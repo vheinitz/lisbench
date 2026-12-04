@@ -27,7 +27,13 @@ struct ServerOptions {
     std::size_t max_queued{2000};  // events per stream before a slow reader is dropped
     std::chrono::milliseconds head_timeout{10'000};
     std::chrono::milliseconds keepalive{15'000};  // SSE comment so proxies keep the stream open
+    // Not empty: every /api/ request but /api/health needs it, as
+    // "Authorization: Bearer <token>" or, for EventSource, "?token=<token>".
+    std::string token{};
 };
+
+// Whether a request may use the API (constant time in the token's length).
+[[nodiscard]] bool authorized(const Request& r, std::string_view token);
 
 class Server {
 public:

@@ -15,9 +15,30 @@ constexpr auto use_tuple = asio::as_tuple(asio::use_awaitable);
 
 }  // namespace
 
+bool authorized(const Request& r, std::string_view token) {
+    if (token.empty() || !r.path.starts_with("/api/") || r.path == "/api/health") {
+        return true;
+    }
+    std::string_view given;
+    const auto header = r.header("authorization");
+    if (header.starts_with("Bearer ")) {
+        given = header.substr(7);
+    } else if (const auto it = r.query.find("token"); it != r.query.end()) {
+        given = it->second;
+    }
+    if (given.size() != token.size()) {
+        return false;
+    }
+    unsigned char diff = 0;
+    for (std::size_t i = 0; i < token.size(); ++i) {
+        diff |= static_cast<unsigned char>(given[i] ^ token[i]);
+    }
+    return diff == 0;
+}
+
 Server::Server(const asio::any_io_executor& executor, const asio::ip::tcp::endpoint& at,
                ServerOptions options)
-    : acceptor_{executor}, options_{options} {
+    : acceptor_{executor}, options_{std::move(options)} {
     acceptor_.open(at.protocol());
     acceptor_.set_option(asio::ip::tcp::acceptor::reuse_address{true});
     acceptor_.bind(at);
@@ -104,6 +125,13 @@ asio::awaitable<void> Server::serve(asio::ip::tcp::socket socket) {
         co_return;
     }
     const auto& request = parser.request();
+    if (!authorized(request, options_.token)) {
+        auto denied = error(401, "a token is needed (Authorization: Bearer ...)");
+        denied.headers.emplace_back("WWW-Authenticate", "Bearer");
+        const auto out = serialize(denied);
+        (void)co_await asio::async_write(socket, asio::buffer(out), use_tuple);
+        co_return;
+    }
     if (request.method == "GET" && request.path == "/api/events") {
         if (streams_.size() >= options_.max_streams) {
             const auto out = serialize(error(503, "too many event streams"));

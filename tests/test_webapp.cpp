@@ -30,12 +30,12 @@ struct Reply {
 };
 
 asio::awaitable<Reply> http(std::uint16_t port, std::string method, std::string target,
-                            json body = nullptr) {
+                            json body = nullptr, std::string headers = {}) {
     asio::ip::tcp::socket s{co_await asio::this_coro::executor};
     co_await s.async_connect({asio::ip::make_address("127.0.0.1"), port}, asio::use_awaitable);
     const auto text = body.is_null() ? std::string{} : body.dump();
-    const auto request = std::format("{} {} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{}", method,
-                                     target, text.size(), text);
+    const auto request = std::format("{} {} HTTP/1.1\r\n{}Content-Length: {}\r\n\r\n{}", method,
+                                     target, headers, text.size(), text);
     co_await asio::async_write(s, asio::buffer(request), asio::use_awaitable);
     std::string out;
     std::array<char, 4096> buf{};
@@ -278,4 +278,137 @@ TEST_CASE("web API: file names are plain names in the data directory") {
     CHECK_FALSE(web::valid_file_name("x.jsonl", {".astm"}));
     CHECK_FALSE(web::valid_file_name(".jsonl", {".jsonl"}));
     CHECK_FALSE(web::valid_file_name("a b.jsonl", {".jsonl"}));
+}
+
+TEST_CASE("web API: a test runner resets a LIS session and reads its messages and results") {
+    const auto dir = fs::temp_directory_path() / "lisbench_webapp_runner_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "sessions");
+    asio::io_context io;
+    const auto lis_port = free_port(io);
+    std::ofstream(dir / "sessions" / "lis.yaml") << std::format(R"(lisbench: session/1
+name: lis
+type: lis
+timing: fast-test
+autostart: true
+links:
+  - {{role: main, transport: tcp-server, tcp: {{address: 127.0.0.1, port: {}}}}}
+lis:
+  unsolicited: accept
+  specimens:
+    - {{id: S-1, patient_id: P-1, patient_name: Doe^Jane, tests: [GLU]}}
+)",
+                                                                lis_port);
+    std::ofstream(dir / "sessions" / "analyzer.yaml") << std::format(R"(lisbench: session/1
+name: analyzer
+type: device
+timing: fast-test
+links:
+  - {{role: main, transport: tcp-client, tcp: {{host: 127.0.0.1, port: {}}}}}
+device: {{mode: host-query, specimens: [S-1], interval: 100ms, query_timeout: 5s, measure_time: 100ms}}
+)",
+                                                                     lis_port);
+    const std::string token = "0123456789abcdef-test";
+    web::Server server{
+        io.get_executor(), {asio::ip::make_address("127.0.0.1"), 0}, {.token = token}};
+    web::App app{server, {.version = "test", .data_dir = dir, .profile_search = {}}};
+    CHECK(app.autostart().empty());
+    const auto port = server.port();
+    asio::co_spawn(io, server.run(), asio::detached);
+
+    const std::string auth = std::format("Authorization: Bearer {}\r\n", token);
+    const json start_analyzer = {{"name", "analyzer"}};
+    const json reset_lis = {{"name", "lis"}};
+    std::map<std::string, Reply> r;
+    std::chrono::steady_clock::duration empty_poll{};
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            r["health"] = co_await http(port, "GET", "/api/health");
+            r["no token"] = co_await http(port, "GET", "/api/sessions");
+            r["wrong token"] = co_await http(port, "GET", "/api/sessions", nullptr,
+                                             "Authorization: Bearer 0123456789abcdef-xxxx\r\n");
+            r["query token"] = co_await http(port, "GET", "/api/sessions?token=" + token);
+            r["seeded"] = co_await http(port, "GET", "/api/session/orders?name=lis", nullptr, auth);
+            r["start"] = co_await http(port, "POST", "/api/session/start", start_analyzer, auth);
+            // Waits until the result is there, not a fixed time.
+            r["results"] = co_await http(
+                port, "GET", "/api/session/results?name=lis&specimen=S-1&wait=20", nullptr, auth);
+            r["incoming"] =
+                co_await http(port, "GET", "/api/session/messages?name=lis&dir=in", nullptr, auth);
+            const auto last = r["incoming"].body["last_seq"].get<std::uint64_t>();
+            const auto t0 = std::chrono::steady_clock::now();
+            r["nothing new"] = co_await http(
+                port, "GET", std::format("/api/session/messages?name=lis&since={}&wait=1", last),
+                nullptr, auth);
+            empty_poll = std::chrono::steady_clock::now() - t0;
+            r["reset"] = co_await http(port, "POST", "/api/session/reset", reset_lis, auth);
+            r["after reset"] =
+                co_await http(port, "GET", "/api/session/orders?name=lis", nullptr, auth);
+            r["journal after reset"] =
+                co_await http(port, "GET", "/api/session/messages?name=lis", nullptr, auth);
+            r["status after reset"] =
+                co_await http(port, "GET", "/api/session?name=lis", nullptr, auth);
+            r["bad wait"] =
+                co_await http(port, "GET", "/api/session/messages?name=lis&wait=x", nullptr, auth);
+            r["not lis"] =
+                co_await http(port, "GET", "/api/session/results?name=analyzer", nullptr, auth);
+            app.stop_all();
+            server.stop();
+        },
+        asio::detached);
+    io.run_for(40s);
+
+    CHECK(r["health"].status == 200);
+    CHECK(r["health"].body["version"] == "test");
+    CHECK(r["no token"].status == 401);
+    CHECK(r["wrong token"].status == 401);
+    CHECK(r["query token"].status == 200);
+
+    // The order book starts as the session file says.
+    REQUIRE(r["seeded"].status == 200);
+    REQUIRE(r["seeded"].body["items"].size() == 1);
+    CHECK(r["seeded"].body["items"][0]["patient_name"] == "Doe^Jane");
+    CHECK(r["seeded"].body["items"][0]["state"] == "new");
+
+    CHECK(r["start"].status == 200);
+    INFO(r["results"].body.dump(1));
+    REQUIRE(r["results"].status == 200);
+    REQUIRE(r["results"].body["items"].size() == 1);
+    const auto& result = r["results"].body["items"][0];
+    CHECK(result["test"] == "GLU");
+    CHECK(result["state"] == "final");
+    CHECK_FALSE(result["value"].get<std::string>().empty());
+
+    // The journal: the query and the results, records with their fields.
+    const auto& incoming = r["incoming"].body["messages"];
+    REQUIRE(incoming.size() >= 2);
+    bool query = false;
+    bool glu = false;
+    for (const auto& m : incoming) {
+        CHECK(m["dir"] == "in");
+        for (const auto& rec : m["records"]) {
+            query = query || rec["type"] == "Q";
+            // R-3 universal test ID: ^^^GLU, components of the first repeat.
+            glu = glu || (rec["type"] == "R" && rec["fields"][2][0][3] == "GLU");
+        }
+    }
+    CHECK(query);
+    CHECK(glu);
+    CHECK(r["nothing new"].body["messages"].empty());
+    CHECK(empty_poll >= 900ms);
+
+    // Reset: back to the file's specimens, journal and counters empty.
+    CHECK(r["reset"].body["reset_epoch"] == 1);
+    REQUIRE(r["after reset"].body["items"].size() == 1);
+    CHECK(r["after reset"].body["items"][0]["state"] == "new");
+    CHECK(r["after reset"].body["reset_epoch"] == 1);
+    CHECK(r["journal after reset"].body["messages"].empty());
+    CHECK(r["journal after reset"].body["last_seq"].get<std::uint64_t>() >=
+          r["incoming"].body["last_seq"].get<std::uint64_t>());
+    CHECK(r["status after reset"].body["status"]["messages_in"] == 0);
+    CHECK(r["status after reset"].body["status"]["reset_epoch"] == 1);
+    CHECK(r["bad wait"].status == 400);
+    CHECK(r["not lis"].status == 400);
+    fs::remove_all(dir);
 }

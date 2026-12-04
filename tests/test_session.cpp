@@ -10,6 +10,7 @@
 #include "lisbench/session/catalog.hpp"
 #include "lisbench/session/config.hpp"
 #include "lisbench/session/device_model.hpp"
+#include "lisbench/session/manager.hpp"
 #include "lisbench/session/order_book.hpp"
 
 using namespace lisbench;
@@ -136,6 +137,38 @@ lis: {unsolicited: ignore, no_order_reply: empty}
                     "{mode: host-query, interval: soon}\n",
              std::string{"lisbench: session/1\nname: ../evil\ntype: lis\nlinks: [{transport: "
                          "tcp-server, tcp: {port: 1}}]\n"},
+         }) {
+        INFO(bad);
+        CHECK_FALSE(parse_session(bad));
+    }
+    // Specimens the order book starts with (and returns to on a reset), autostart.
+    const auto seeded = parse_session(R"(
+lisbench: session/1
+name: seeded
+type: lis
+autostart: true
+links: [{transport: tcp-server, tcp: {port: 1500}}]
+lis:
+  specimens:
+    - {id: S-1, patient_id: P-1, patient_name: Doe^Jane, tests: [GLU, FLUA]}
+    - {id: S-2}
+)");
+    REQUIRE(seeded);
+    CHECK(seeded->autostart);
+    REQUIRE(seeded->lis.specimens.size() == 2);
+    CHECK(seeded->lis.specimens[0].tests == std::vector<std::string>{"GLU", "FLUA"});
+    CHECK(parse_session(to_yaml(*seeded)).value() == *seeded);
+    CHECK(parse_session(config_json(*seeded).dump()).value() == *seeded);
+    const auto book = seed_book(seeded->lis).value();
+    CHECK(book.specimens().size() == 2);
+    CHECK(state_of(book, "S-1", "FLUA") == "new");
+    for (const auto& bad : {
+             base + "type: lis\nlinks: [{transport: tcp-server, tcp: {port: 1}}]\nlis: "
+                    "{specimens: [{id: A}, {id: A}]}\n",
+             base + "type: lis\nlinks: [{transport: tcp-server, tcp: {port: 1}}]\nlis: "
+                    "{specimens: [{tests: [GLU]}]}\n",
+             base + "type: lis\nlinks: [{transport: tcp-server, tcp: {port: 1}}]\nlis: "
+                    "{specimens: [{id: A, what: 1}]}\n",
          }) {
         INFO(bad);
         CHECK_FALSE(parse_session(bad));

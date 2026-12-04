@@ -32,6 +32,7 @@ namespace {
 
 constexpr auto use_tuple = asio::as_tuple(asio::use_awaitable);
 constexpr std::size_t max_capture_events = 50'000;
+constexpr int max_wait_s = 60;  // long poll: ?wait=S
 
 std::string clock_text(std::chrono::system_clock::time_point t) {
     return std::format("{:%T}", std::chrono::floor<std::chrono::milliseconds>(t));
@@ -130,13 +131,16 @@ struct App::State {
           executor{s.executor()},
           monitor_task{executor},
           sim_task{executor},
-          conform_task{executor} {
+          conform_task{executor},
+          changes{executor} {
+        changes.expires_at(asio::steady_timer::time_point::max());
         if (!options.data_dir.empty()) {
             sessions = std::make_unique<session::Manager>(
                 executor,
                 session::ManagerOptions{.data_dir = options.data_dir,
                                         .profile_search = options.profile_search},
                 [this](std::string_view name, std::string_view kind, const json& data) {
+                    changes.cancel();  // wakes the long polls; they look again
                     publish("session", {{"name", name}, {"kind", kind}, {"data", data}});
                 });
         }
@@ -148,6 +152,7 @@ struct App::State {
     Task monitor_task;
     Task sim_task;
     Task conform_task;
+    asio::steady_timer changes;  // cancelled on every session event
     json last_result = nullptr;
     std::unique_ptr<session::Manager> sessions;
 
@@ -564,6 +569,42 @@ struct App::State {
         return field<std::string>(body, key, "");
     }
 
+    static std::string query(const Request& r, const char* key) {
+        const auto it = r.query.find(key);
+        return it == r.query.end() ? std::string{} : it->second;
+    }
+
+    static std::chrono::steady_clock::time_point deadline(const Request& r) {
+        int s = 0;
+        if (const auto w = query(r, "wait"); !w.empty()) {
+            try {
+                s = std::stoi(w);
+            } catch (const std::exception&) {
+                throw std::invalid_argument("'wait' is a number of seconds");
+            }
+        }
+        return std::chrono::steady_clock::now() +
+               std::chrono::seconds{std::clamp(s, 0, max_wait_s)};
+    }
+
+    // Answers as soon as `ready` says the answer is there, or at the deadline
+    // with what there is: woken by every session event, no polling.
+    asio::awaitable<Response> long_poll(std::chrono::steady_clock::time_point until,
+                                        std::function<std::expected<json, std::string>()> look,
+                                        std::function<bool(const json&)> ready) {
+        while (true) {
+            auto j = look();
+            if (!j) {
+                co_return error(400, j.error());
+            }
+            if (ready(*j) || std::chrono::steady_clock::now() >= until) {
+                co_return json_response(j->dump());
+            }
+            asio::steady_timer t{executor, until};
+            (void)co_await (changes.async_wait(use_tuple) || t.async_wait(use_tuple));
+        }
+    }
+
     // Sessions (docs/spec/features.md, section 9).
     void install_sessions(
         const std::function<void(std::string, std::function<Response(const json&)>)>& post,
@@ -596,6 +637,43 @@ struct App::State {
             manager().stop(text(b, "name"));
             return json_response(R"({"ok":true})");
         });
+        post("/api/session/reset", [this](const json& b) {
+            const auto name = text(b, "name");
+            if (auto r = manager().reset(
+                    name, {.drop_connections = field<bool>(b, "drop_connections", false)});
+                !r) {
+                return error(400, r.error());
+            }
+            return json_response(
+                json{{"ok", true}, {"reset_epoch", manager().reset_epoch(name)}}.dump());
+        });
+        get_async("/api/session/messages", [this](const Request& r) {
+            const auto name = query(r, "name");
+            session::MessageFilter f{.dir = query(r, "dir"), .link = query(r, "link")};
+            if (const auto since = query(r, "since"); !since.empty()) {
+                try {
+                    f.since = std::stoull(since);
+                } catch (const std::exception&) {
+                    throw std::invalid_argument("'since' is a sequence number");
+                }
+            }
+            return long_poll(
+                deadline(r), [this, name, f] { return manager().messages(name, f); },
+                [](const json& j) { return !j["messages"].empty(); });
+        });
+        const auto item_route = [this](std::string path, bool results) {
+            get_async(std::move(path), [this, results](const Request& r) {
+                const auto name = query(r, "name");
+                const session::ItemFilter f{.specimen = query(r, "specimen"),
+                                            .test = query(r, "test"),
+                                            .with_result = results};
+                return long_poll(
+                    deadline(r), [this, name, f] { return manager().items(name, f); },
+                    [](const json& j) { return !j["items"].empty(); });
+            });
+        };
+        item_route("/api/session/results", true);
+        item_route("/api/session/orders", false);
         get("/api/catalog", [this](const Request&) {
             return json_response(session::catalog_json(manager().catalog()).dump());
         });
@@ -705,6 +783,19 @@ struct App::State {
         });
     }
 
+    // Routes that wait (long poll); the handler's coroutine owns the request.
+    void get_async(std::string path, std::function<asio::awaitable<Response>(const Request&)> fn) {
+        server.route("GET", std::move(path),
+                     // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines)
+                     [fn = std::move(fn)](Request r) -> asio::awaitable<Response> {
+                         try {
+                             co_return co_await fn(r);
+                         } catch (const std::invalid_argument& e) {
+                             co_return error(400, e.what());
+                         }
+                     });
+    }
+
     void install() {
         const auto post = [this](std::string path, std::function<Response(const json&)> fn) {
             // The handler lives in the server's route table as long as the server.
@@ -734,6 +825,9 @@ struct App::State {
                              }
                          });
         };
+        get("/api/health", [this](const Request&) {
+            return json_response(json{{"ok", true}, {"version", options.version}}.dump());
+        });
         get("/api/status", [this](const Request&) { return json_response(status().dump()); });
         get("/api/files", [this](const Request&) { return json_response(files().dump()); });
         get("/api/capture", [this](const Request& r) {
@@ -786,6 +880,10 @@ App::App(Server& server, AppOptions options)
 }
 
 App::~App() = default;
+
+std::vector<std::string> App::autostart() {
+    return state_->sessions ? state_->sessions->autostart() : std::vector<std::string>{};
+}
 
 void App::stop_all() {
     if (state_->sessions) {

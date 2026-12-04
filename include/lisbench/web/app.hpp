@@ -42,6 +42,8 @@ public:
 
     // Stops whatever runs (monitor, simulator, conformance test).
     void stop_all();
+    // Starts the sessions marked autostart; the errors, by session.
+    std::vector<std::string> autostart();
 
     struct State;  // public for the implementation's free functions
 

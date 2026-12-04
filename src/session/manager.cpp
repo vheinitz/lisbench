@@ -27,7 +27,7 @@ using std::chrono::milliseconds;
 namespace {
 
 constexpr auto use_tuple = asio::as_tuple(asio::use_awaitable);
-constexpr std::size_t log_keep = 500;
+constexpr std::size_t log_keep = 5000;  // docs/spec/features.md, 9.2
 constexpr std::size_t specimens_keep = 50;
 
 std::string clock_text() {
@@ -95,7 +95,8 @@ json to_json(const SessionStatus& s) {
             {"messages_out", s.messages_out},
             {"last_activity", s.last_activity},
             {"last_problem", s.last_problem},
-            {"error", s.error}};
+            {"error", s.error},
+            {"reset_epoch", s.reset_epoch}};
 }
 
 std::expected<OrderBook, std::string> load_book(const fs::path& file) {
@@ -126,6 +127,54 @@ std::expected<void, std::string> save_book(const OrderBook& book, const fs::path
         return std::unexpected(std::format("cannot write {}: {}", file.string(), ec.message()));
     }
     return {};
+}
+
+std::expected<OrderBook, std::string> seed_book(const LisConfig& lis) {
+    OrderBook book;
+    for (const auto& s : lis.specimens) {
+        if (auto r = book.add_specimen(
+                {.id = s.id, .patient_id = s.patient_id, .patient_name = s.patient_name});
+            !r) {
+            return std::unexpected(r.error());
+        }
+        for (const auto& t : s.tests) {
+            if (auto r = book.add_test(s.id, t); !r) {
+                return std::unexpected(r.error());
+            }
+        }
+    }
+    return book;
+}
+
+json item_list(const OrderBook& book, const ItemFilter& filter) {
+    json out = json::array();
+    for (const auto& s : book.specimens()) {
+        if (!filter.specimen.empty() && s.id != filter.specimen) {
+            continue;
+        }
+        for (const auto& i : s.items) {
+            if ((!filter.test.empty() && i.test != filter.test) ||
+                (filter.with_result && !i.result)) {
+                continue;
+            }
+            json e = {{"specimen", s.id},
+                      {"patient_id", s.patient_id},
+                      {"patient_name", s.patient_name},
+                      {"test", i.test},
+                      {"state", to_string(i.state)},
+                      {"unsolicited", i.unsolicited},
+                      {"review", i.review}};
+            const auto r = i.result.value_or(ResultData{});
+            e["value"] = r.value;
+            e["unit"] = r.unit;
+            e["flags"] = r.flags;
+            e["status"] = r.status;
+            e["operator"] = r.operator_id;
+            e["completed_at"] = r.completed_at;
+            out.push_back(std::move(e));
+        }
+    }
+    return out;
 }
 
 // --- one link of a running session -------------------------------------------
@@ -259,6 +308,13 @@ public:
         co_return std::expected<void, std::string>{};
     }
 
+    // Closes the partner connection; a server link waits for the next one.
+    void drop() {
+        if (const auto s = session_) {
+            s->stop();
+        }
+    }
+
     void stop() {
         stopping_ = true;
         std::error_code ec;
@@ -388,7 +444,25 @@ public:
         for (const auto& l : links_) {
             s.links.push_back(l->status());
         }
+        s.reset_epoch = manager_.reset_epoch(config_.name);
         return s;
+    }
+
+    // Back to the start; the links keep listening (see ResetOptions).
+    void reset(const ResetOptions& options) {
+        status_.messages_in = 0;
+        status_.messages_out = 0;
+        status_.last_activity.clear();
+        status_.last_problem.clear();
+        log_.clear();
+        if (options.drop_connections) {
+            for (auto& l : links_) {
+                l->drop();
+            }
+        }
+        reset_type();
+        log("reset to the session file's state");
+        publish_status();
     }
     [[nodiscard]] const SessionConfig& config() const noexcept { return config_; }
     [[nodiscard]] json recent_log() const {
@@ -404,6 +478,20 @@ protected:
     virtual asio::awaitable<void> work() = 0;
     // A link changed state (waiting, connected, closed).
     virtual void links_changed() {}
+    // The type's own part of reset().
+    virtual void reset_type() = 0;
+    void journal(std::string_view dir, std::string_view link,
+                 const std::vector<std::string>& records, bool complete = true) {
+        manager_.journal(config_.name, dir, link, records, complete, text_);
+    }
+    static std::vector<std::string> record_texts(const io::Transfer& t) {
+        std::vector<std::string> out;
+        out.reserve(t.records.size());
+        for (const auto& r : t.records) {
+            out.push_back(lisbench::to_string(r));
+        }
+        return out;
+    }
 
     [[nodiscard]] asio::any_io_executor m_executor() const { return executor_; }
 
@@ -503,6 +591,16 @@ public:
     [[nodiscard]] json state() const override { return book_.to_json(); }
     [[nodiscard]] OrderBook& book() noexcept { return book_; }
 
+    void reset_type() override {
+        if (auto seed = seed_book(config_.lis)) {
+            book_ = std::move(*seed);
+        } else {
+            book_.clear();
+            problem(seed.error());
+        }
+        changed();
+    }
+
     void changed() {
         if (auto r = save_book(book_, manager_.state_file(config_.name)); !r) {
             problem(r.error());
@@ -523,6 +621,7 @@ public:
             co_return;
         }
         activity(false);
+        journal("out", l->status().role, out.records);
         if (!out.items.empty()) {  // "no order" changes nothing: no need to write the state file
             book_.delivered(out);
             changed();
@@ -548,6 +647,7 @@ private:
         log(std::format("{}: received {} records{}", from.status().role, t.records.size(),
                         t.complete ? "" : " (INCOMPLETE: " + t.reason + ")"),
             printable_records(t));
+        journal("in", from.status().role, record_texts(t), t.complete);
         auto m = parse(t);
         if (!m) {
             problem(m.error());
@@ -578,9 +678,10 @@ public:
                    lis02::TextOptions text, lis01::Timing timing, const Catalog& catalog)
         : Instance{m, std::move(ex), c, text, timing}, model_{c.device, catalog, c.name} {
         auto& l = *links_.front();
-        l.on_transfer([this](const io::Transfer& t) {
+        l.on_transfer([this, &l](const io::Transfer& t) {
             activity(true);
             log(std::format("received {} records", t.records.size()), printable_records(t));
+            journal("in", l.status().role, record_texts(t), t.complete);
             inbox_.push_back(t);
             wake();
         });
@@ -600,6 +701,12 @@ public:
         return {{"specimens", std::move(list)}};
     }
 
+    // Done between specimens: a specimen being worked on holds a reference.
+    void reset_type() override {
+        reset_pending_ = true;
+        wake();
+    }
+
 protected:
     asio::awaitable<void> work() override {
         auto& l = *links_.front();
@@ -607,6 +714,13 @@ protected:
             "instrument simulator started, mode {}",
             config_.device.mode == DeviceMode::unsolicited ? "unsolicited" : "host query"));
         while (!stopping_) {
+            if (reset_pending_) {
+                reset_pending_ = false;
+                recent_.clear();
+                inbox_.clear();
+                model_ = DeviceModel{config_.device, manager_.catalog(), config_.name};
+                manager_.publish(config_.name, "specimens", state());
+            }
             if (!l.connected()) {
                 co_await wait(milliseconds{200});
                 continue;
@@ -614,10 +728,10 @@ protected:
             DeviceSpecimen s;
             if (!model_.next(s)) {
                 log("all specimens of the list are done");
-                while (!stopping_) {
+                while (!stopping_ && !reset_pending_) {
                     co_await wait(std::chrono::hours{1});
                 }
-                break;
+                continue;
             }
             recent_.push_back(s);
             co_await work_on(&l);
@@ -650,6 +764,7 @@ private:
                 co_return;
             }
             activity(false);
+            journal("out", l.status().role, q);
             update(SpecimenState::queried);
             const auto until = std::chrono::steady_clock::now() + config_.device.query_timeout;
             std::optional<lis02::Message> answer;
@@ -690,12 +805,14 @@ private:
             co_return;
         }
         activity(false);
+        journal("out", l.status().role, results);
         update(SpecimenState::reported);
     }
 
     DeviceModel model_;
     std::deque<DeviceSpecimen> recent_{};
     std::deque<io::Transfer> inbox_{};
+    bool reset_pending_{false};
 };
 
 // --- gateway ------------------------------------------------------------------------
@@ -722,6 +839,12 @@ public:
     }
 
     [[nodiscard]] json state() const override { return state_json(forwarded_, not_forwarded_); }
+
+    void reset_type() override {
+        forwarded_ = {};
+        not_forwarded_ = 0;
+        manager_.publish(config_.name, "gateway", state());
+    }
 
     static json state_json(const std::array<std::size_t, 2>& forwarded, std::size_t not_forwarded) {
         return {{"forwarded", {{"instrument", forwarded[0]}, {"lis", forwarded[1]}}},
@@ -768,6 +891,7 @@ private:
         if (t.records.empty()) {
             return;  // ENQ ... EOT without frames: nothing to forward
         }
+        journal("in", role, record_texts(t), t.complete);
         const auto direction = std::format("{} -> {}", role, to->status().role);
         if (!t.complete) {
             ++not_forwarded_;
@@ -780,11 +904,7 @@ private:
                                 t.records.size(), to->status().role));
             return;
         }
-        std::vector<std::string> records;
-        records.reserve(t.records.size());
-        for (const auto& r : t.records) {
-            records.push_back(lisbench::to_string(r));
-        }
+        auto records = record_texts(t);
         log(std::format("{}: {} records", direction, records.size()), printable_records(t));
         asio::co_spawn(m_executor(), forward(to, std::move(records), direction, up ? 0 : 1),
                        asio::detached);
@@ -792,11 +912,12 @@ private:
 
     asio::awaitable<void> forward(LinkRunner* to, std::vector<std::string> records,
                                   std::string direction, std::size_t from) {
-        if (const auto r = co_await to->send(std::move(records)); !r) {
+        if (const auto r = co_await to->send(records); !r) {
             ++not_forwarded_;
             problem(std::format("{}: not delivered: {}", direction, r.error()));
             co_return;
         }
+        journal("out", to->status().role, records);
         ++forwarded_.at(from);
         activity(false);
         manager_.publish(config_.name, "gateway", state());
@@ -856,7 +977,7 @@ std::vector<SessionStatus> Manager::list() const {
             out.push_back(it->second->status());
             continue;
         }
-        SessionStatus s{.name = name};
+        SessionStatus s{.name = name, .reset_epoch = reset_epoch(name)};
         if (const auto c = config(name)) {
             s.type = c->type;
             for (const auto& l : c->links) {
@@ -923,6 +1044,7 @@ std::expected<void, std::string> Manager::remove(std::string_view name) {
         return std::unexpected(std::format("no session {}", name));
     }
     fs::remove(state_file(name), ec);
+    journals_.erase(std::string{name});
     return {};
 }
 
@@ -985,7 +1107,9 @@ std::expected<void, std::string> Manager::start(std::string_view name) {
     }
     std::unique_ptr<Instance> inst;
     if (c->type == SessionType::lis) {
-        auto book = load_book(state_file(name));
+        std::error_code ec;
+        auto book =
+            fs::exists(state_file(name), ec) ? load_book(state_file(name)) : seed_book(c->lis);
         if (!book) {
             return std::unexpected(book.error());
         }
@@ -1019,7 +1143,10 @@ void Manager::finished(std::string_view name) {
     asio::post(executor_, [this, n = std::string{name}] {
         instances_.erase(n);
         if (const auto c = config(n)) {
-            SessionStatus s{.name = n, .type = c->type, .state = RunState::stopped};
+            SessionStatus s{.name = n,
+                            .type = c->type,
+                            .state = RunState::stopped,
+                            .reset_epoch = reset_epoch(n)};
             for (const auto& l : c->links) {
                 s.links.push_back({.role = l.role, .label = l.label(), .state = LinkState::closed});
             }
@@ -1039,14 +1166,17 @@ std::expected<json, std::string> Manager::details(std::string_view name) const {
         j["log"] = it->second->recent_log();
         j["state"] = it->second->state();
     } else {
-        SessionStatus s{.name = std::string{name}, .type = c->type};
+        SessionStatus s{
+            .name = std::string{name}, .type = c->type, .reset_epoch = reset_epoch(name)};
         for (const auto& l : c->links) {
             s.links.push_back({.role = l.role, .label = l.label(), .state = LinkState::closed});
         }
         j["status"] = to_json(s);
         j["log"] = json::array();
         if (c->type == SessionType::lis) {
-            auto book = load_book(state_file(name));
+            std::error_code ec;
+            auto book =
+                fs::exists(state_file(name), ec) ? load_book(state_file(name)) : seed_book(c->lis);
             j["state"] = book ? book->to_json() : json::object();
         } else if (c->type == SessionType::gateway) {
             j["state"] = GatewayInstance::state_json({}, 0);
@@ -1119,6 +1249,120 @@ std::expected<void, std::string> Manager::cancel_item(std::string_view name,
     }
     asio::co_spawn(executor_, lis->deliver(std::move(*out), "cancellation"), asio::detached);
     return {};
+}
+
+std::vector<std::string> Manager::autostart() {
+    std::vector<std::string> errors;
+    for (const auto& s : list()) {
+        const auto c = config(s.name);
+        if (!c || !c->autostart || running(s.name)) {
+            continue;
+        }
+        if (auto r = start(s.name); !r) {
+            errors.push_back(std::format("{}: {}", s.name, r.error()));
+        }
+    }
+    return errors;
+}
+
+std::uint64_t Manager::reset_epoch(std::string_view name) const {
+    const auto it = journals_.find(name);
+    return it == journals_.end() ? 0 : it->second.epoch;
+}
+
+std::expected<void, std::string> Manager::reset(std::string_view name, ResetOptions options) {
+    const auto c = config(name);
+    if (!c) {
+        return std::unexpected(c.error());
+    }
+    std::optional<OrderBook> seed;
+    if (c->type == SessionType::lis) {
+        auto b = seed_book(c->lis);
+        if (!b) {
+            return std::unexpected(b.error());
+        }
+        seed = std::move(*b);
+    }
+    auto& j = journals_[std::string{name}];
+    j.entries.clear();
+    ++j.epoch;
+    if (const auto it = instances_.find(name); it != instances_.end()) {
+        it->second->reset(options);  // the instance writes the state file itself
+    } else if (seed) {
+        if (auto r = save_book(*seed, state_file(name)); !r) {
+            return r;
+        }
+        publish(name, "book", seed->to_json());
+    }
+    publish(name, "reset", json{{"reset_epoch", j.epoch}});
+    return {};
+}
+
+void Manager::journal(std::string_view session, std::string_view dir, std::string_view link,
+                      const std::vector<std::string>& records, bool complete,
+                      const lis02::TextOptions& text) {
+    json list = json::array();
+    const auto m = lis02::parse(records, {.text = text, .strict = false});
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        json fields = json::array();
+        if (m && i < m->records.size()) {
+            for (const auto& f : m->records[i].fields) {
+                json repeats = json::array();
+                for (const auto& r : f) {
+                    repeats.push_back(r);
+                }
+                fields.push_back(std::move(repeats));
+            }
+        }
+        list.push_back({{"type", records[i].empty() ? std::string{} : records[i].substr(0, 1)},
+                        {"text", records[i]},
+                        {"fields", std::move(fields)}});
+    }
+    json e = {{"seq", ++last_seq_}, {"t", clock_text()},    {"dir", dir},
+              {"link", link},       {"complete", complete}, {"records", std::move(list)}};
+    auto& j = journals_[std::string{session}];
+    j.entries.push_back(e);
+    while (j.entries.size() > options_.journal_keep) {
+        j.entries.pop_front();
+    }
+    publish(session, "message", e);
+}
+
+std::expected<json, std::string> Manager::messages(std::string_view name,
+                                                   const MessageFilter& filter) const {
+    if (const auto c = config(name); !c) {
+        return std::unexpected(c.error());
+    }
+    json list = json::array();
+    std::uint64_t epoch = 0;
+    if (const auto it = journals_.find(name); it != journals_.end()) {
+        epoch = it->second.epoch;
+        for (const auto& e : it->second.entries) {
+            if (e["seq"].get<std::uint64_t>() <= filter.since ||
+                (!filter.dir.empty() && e["dir"] != filter.dir) ||
+                (!filter.link.empty() && e["link"] != filter.link)) {
+                continue;
+            }
+            list.push_back(e);
+        }
+    }
+    return json{{"reset_epoch", epoch}, {"last_seq", last_seq_}, {"messages", std::move(list)}};
+}
+
+std::expected<json, std::string> Manager::items(std::string_view name,
+                                                const ItemFilter& filter) const {
+    const auto d = details(name);
+    if (!d) {
+        return std::unexpected(d.error());
+    }
+    if ((*d)["config"]["type"] != "lis") {
+        return std::unexpected(std::format("{} is not a LIS session", name));
+    }
+    const auto book = OrderBook::from_json((*d)["state"]);
+    if (!book) {
+        return std::unexpected(book.error());
+    }
+    return json{{"reset_epoch", reset_epoch(name)}, {"items", item_list(*book, filter)}};
 }
 
 }  // namespace lisbench::session

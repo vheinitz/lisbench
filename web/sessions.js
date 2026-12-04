@@ -16,7 +16,9 @@
  *            low_level?: string, serial?: SerialCfg, tcp?: {address?: string, host?: string, port: number}}} LinkCfg
  * @typedef {{lisbench: string, name: string, type: SessionType, profile: string,
  *            timing: string, links: LinkCfg[],
- *            lis?: {unsolicited: string, answer_queries: boolean, no_order_reply: string},
+ *            autostart?: boolean,
+ *            lis?: {unsolicited: string, answer_queries: boolean, no_order_reply: string,
+ *                   specimens?: {id: string, patient_id?: string, patient_name?: string, tests?: string[]}[]},
  *            device?: {mode: string, specimens: string[] | {prefix: string, start: number},
  *                      tests: string[], interval: string, query_timeout: string,
  *                      measure_time: string}}} SessionCfg
@@ -59,17 +61,41 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
+// API token (serve --token-file): kept in this browser, sent with every request.
+
+/** @returns {Record<string, string>} */
+function authHeaders() {
+  const t = window.localStorage.getItem("lisbench.token");
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
+/** @returns {boolean} whether a token was entered */
+function askToken() {
+  const t = window.prompt("This lisbench server needs an API token:");
+  if (!t) return false;
+  window.localStorage.setItem("lisbench.token", t.trim());
+  return true;
+}
+
+/** @returns {string} the event stream's URL (EventSource cannot send headers) */
+function eventsUrl() {
+  const t = window.localStorage.getItem("lisbench.token");
+  return t ? `/api/events?${new URLSearchParams({ token: t })}` : "/api/events";
+}
+
 /**
  * @param {string} path
  * @param {object} [body]
  * @returns {Promise<any>}
  */
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
+  const request = () => fetch(path, body === undefined ? { headers: authHeaders() } : {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
+  let response = await request();
+  if (response.status === 401 && askToken()) response = await request();
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.error ?? `${response.status} ${response.statusText}`);
@@ -299,6 +325,8 @@ function renderSessions() {
         running
           ? h("button", { type: "button", onclick: guarded(() => api("/api/session/stop", { name: s.name })) }, "Stop")
           : h("button", { type: "button", class: "primary", disabled: Boolean(s.error), onclick: guarded(() => api("/api/session/start", { name: s.name })) }, "Start"),
+        h("button", { type: "button", title: "back to the session file's state: order book, counters, log, journal",
+          disabled: Boolean(s.error), onclick: guarded(() => api("/api/session/reset", { name: s.name })) }, "Reset"),
         h("button", { type: "button", onclick: () => void openSession(s.name) }, "Open"),
         !running && h("button", { type: "button", onclick: guarded(async () => {
           await api("/api/session/delete", { name: s.name });
@@ -512,7 +540,9 @@ function openEditor(cfg, isNew) {
           { "y-record": "O record with report type Y", "empty": "header and terminator only" }))));
     typeSettings = () => ({ lis: { unsolicited: unsolicited.get(),
       answer_queries: /** @type {HTMLInputElement} */ (input(form, "answer_queries")).checked,
-      no_order_reply: input(form, "no_order_reply").value } });
+      no_order_reply: input(form, "no_order_reply").value,
+      // Not edited here (session file only), but kept when saving.
+      specimens: l.specimens ?? [] } });
   } else {
     const d = cfg.device ?? /** @type {NonNullable<SessionCfg["device"]>} */ (newConfig("device").device);
     const listed = Array.isArray(d.specimens);
@@ -553,6 +583,7 @@ function openEditor(cfg, isNew) {
     /** @type {SessionCfg} */
     const out = { lisbench: "session/1", name: input(form, "name").value.trim(), type: cfg.type,
       profile: input(form, "profile").value, timing: input(form, "timing").value,
+      autostart: cfg.autostart ?? false,
       links: linkEditors.map((e) => e.get()), ...typeSettings() };
     await api("/api/session/save", { config: out });
     editor.hidden = true;
@@ -643,6 +674,8 @@ function buildSession(name, pane, d) {
         running
           ? h("button", { type: "button", onclick: guarded(() => api("/api/session/stop", { name })) }, "Stop")
           : h("button", { type: "button", class: "primary", onclick: guarded(() => api("/api/session/start", { name })) }, "Start"),
+        h("button", { type: "button", title: "back to the session file's state: order book, counters, log, journal",
+          onclick: guarded(() => api("/api/session/reset", { name })) }, "Reset"),
         !running && h("button", { type: "button", onclick: guarded(async () => {
           const fresh = await api(`/api/session?${new URLSearchParams({ name })}`);
           openEditor(fresh.config, false);
@@ -670,6 +703,7 @@ function buildSession(name, pane, d) {
     pane, type: d.config.type,
     render: (/** @type {string} */ kind, /** @type {any} */ data) => {
       if (kind === "status") { status = data; drawHeader(); }
+      if (kind === "reset") while (log.childElementCount > 1) log.lastElementChild?.remove();
       if (kind === "log") addLog(data);
       if (kind === "book" || kind === "specimens" || kind === "gateway") view(data);
     },
@@ -938,7 +972,7 @@ function setupCatalog() {
 // --- live events ------------------------------------------------------------------------
 
 function listen() {
-  const source = new EventSource("/api/events");
+  const source = new EventSource(eventsUrl());
   source.addEventListener("session", (ev) => {
     if (!(ev instanceof MessageEvent)) return;
     /** @type {{name: string, kind: string, data: any}} */

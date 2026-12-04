@@ -4,8 +4,10 @@
 
 #include <asio.hpp>
 
+#include <cctype>
 #include <csignal>
 #include <filesystem>
+#include <fstream>
 
 #include "common.hpp"
 #include "lisbench/web/app.hpp"
@@ -46,8 +48,23 @@ int cmd_serve(const ServeFlags& flags) {
         }
     }
 
+    std::string token;
+    if (!flags.token_file.empty()) {
+        std::ifstream in(flags.token_file);
+        std::getline(in, token);
+        while (!token.empty() && std::isspace(static_cast<unsigned char>(token.back())) != 0) {
+            token.pop_back();
+        }
+        if (token.size() < 16) {
+            println(stderr, "serve: {} must hold a token of at least 16 characters",
+                    flags.token_file);
+            return 2;
+        }
+    }
+
     asio::io_context io;
-    web::Server server{io.get_executor(), {address, static_cast<std::uint16_t>(port)}};
+    web::Server server{
+        io.get_executor(), {address, static_cast<std::uint16_t>(port)}, {.token = token}};
     for (const auto& a : web::assets()) {
         server.file(std::string{a.path}, std::string{a.content_type}, a.data);
     }
@@ -59,10 +76,13 @@ int cmd_serve(const ServeFlags& flags) {
             address.is_unspecified() ? "<this host>" : address.to_string(), server.port());
     println("files (captures, messages, scenarios): {}",
             data.empty() ? "none (use --captures DIR)" : data.string());
-    if (!address.is_loopback()) {
+    for (const auto& e : app.autostart()) {
+        println(stderr, "autostart failed: {}", e);
+    }
+    if (!address.is_loopback() && token.empty()) {
         println(stderr,
                 "warning: listening beyond this computer; anyone who reaches {} can start "
-                "connections from here (no authentication)",
+                "connections from here (no authentication; see --token-file)",
                 flags.http);
     }
 

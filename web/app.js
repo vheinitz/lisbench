@@ -39,17 +39,41 @@ function toast(text) {
   t.dataset.timer = String(window.setTimeout(() => { t.hidden = true; }, 6000));
 }
 
+// API token (serve --token-file): kept in this browser, sent with every request.
+
+/** @returns {Record<string, string>} */
+function authHeaders() {
+  const t = window.localStorage.getItem("lisbench.token");
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
+/** @returns {boolean} whether a token was entered */
+function askToken() {
+  const t = window.prompt("This lisbench server needs an API token:");
+  if (!t) return false;
+  window.localStorage.setItem("lisbench.token", t.trim());
+  return true;
+}
+
+/** @returns {string} the event stream's URL (EventSource cannot send headers) */
+function eventsUrl() {
+  const t = window.localStorage.getItem("lisbench.token");
+  return t ? `/api/events?${new URLSearchParams({ token: t })}` : "/api/events";
+}
+
 /**
  * @param {string} path
  * @param {object} [body]
  * @returns {Promise<any>}
  */
 async function api(path, body) {
-  const response = await fetch(path, body === undefined ? {} : {
+  const request = () => fetch(path, body === undefined ? { headers: authHeaders() } : {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders() },
     body: JSON.stringify(body),
   });
+  let response = await request();
+  if (response.status === 401 && askToken()) response = await request();
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.error ?? `${response.status} ${response.statusText}`);
@@ -370,7 +394,7 @@ function showStatus(s) {
 
 function connect() {
   const link = $("#link", HTMLSpanElement);
-  const source = new EventSource("/api/events");
+  const source = new EventSource(eventsUrl());
   /** @param {string} name @param {(data: any) => void} fn */
   const on = (name, fn) => source.addEventListener(name, (ev) => {
     if (ev instanceof MessageEvent) fn(JSON.parse(ev.data));
@@ -400,6 +424,7 @@ setupNav();
 monitor.setup();
 void conform.setup();
 sim.setup();
-connect();
+// Asks for the token first if the server needs one; then the event stream.
+void api("/api/status").catch(() => {}).finally(connect);
 void loadFiles();
 api("/api/conform/result").then((r) => { if (r && r.results) conform.show(r); }).catch(() => {});

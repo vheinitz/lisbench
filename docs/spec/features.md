@@ -173,7 +173,8 @@ conformance tester share it, so no state crosses threads.
   without a build step for users.
 - Security: listens on 127.0.0.1 unless told otherwise; another address
   prints a warning that anyone on that network can start connections from
-  this machine. No authentication in v0.7.
+  this machine. No authentication in v0.7; since v0.9 an optional API
+  token (`--token-file`, see 9.11).
 - Limits: request line and headers 8 kB, body 1 MB, at most 16 event
   streams; a slow event reader is dropped instead of buffering without
   bound.
@@ -246,6 +247,7 @@ name: bench-uno                 # unique, plain file name characters
 type: device                    # lis | device | gateway (9.10) | monitor | export | conform
 profile: cepheid-genexpert      # optional instrument profile
 timing: lis01-a2                # lis01-a2 | fast-test
+autostart: false                # true: started when `lisbench serve` starts
 links:
   - role: main                  # device: main; lis: main, or orders + results;
                                 # gateway: instrument + lis
@@ -258,6 +260,17 @@ links:
   #   tcp: {address: 0.0.0.0, port: 15001}
 device: {...}                   # 9.6, only for type device
 lis: {...}                      # 9.5, only for type lis
+```
+
+A LIS session may list the specimens its order book starts with; a reset
+(9.11) returns the book to exactly this list, and a first start without a
+state file begins with it:
+
+```yaml
+lis:
+  unsolicited: accept
+  specimens:
+    - {id: S-1, patient_id: P-1, patient_name: Doe^Jane, tests: [GLU]}
 ```
 
 Every value is typed and checked when the file is read, with the line of
@@ -426,3 +439,43 @@ LIS01-A2 cannot refuse, and what it sends then is dropped and reported. An
 incomplete message is not forwarded. Not covered: a LIS01-A2 sender has its
 frames acknowledged before the other side has the message, so a failed
 delivery there is reported, not undone.
+
+### 9.11 API for test runners
+
+Added 2026-12-04. An automated test of an instrument or a LIS interface
+uses lisbench as its partner and checks the far side over HTTP. Every test
+starts from a known state, and waits for messages instead of sleeping.
+
+- **Reset** `POST /api/session/reset {name, drop_connections?}`: the session
+  returns to the state its file describes, whether it is running or not:
+  the order book to the file's `specimens` (empty without), counters, log
+  and journal emptied, an instrument's specimen list from the start, the
+  gateway's counters zero. The listening ports stay open and connected
+  partners stay connected unless `drop_connections` is true, so a partner
+  that reconnects badly does not fail the next test. Each reset increases
+  `reset_epoch` (in the answer and in the status) so the runner can see
+  that its reset took effect.
+- **Journal** `GET /api/session/messages?name=&since=&dir=in|out&link=&wait=`:
+  every message received or sent, in order, the last 5000 per session.
+  Entry: `{seq, t, dir, link, complete, records: [{type, text, fields}]}`;
+  `fields[n-1]` is field n as a list of repeats, each a list of components
+  (unescaped). `seq` grows across resets; the answer carries `last_seq`
+  for the next `since`.
+- **Order items** `GET /api/session/results?name=&specimen=&test=&wait=`
+  (items with a result) and `GET /api/session/orders?...` (all items):
+  `{reset_epoch, items: [{specimen, patient_id, patient_name, test, state,
+  unsolicited, review, value, unit, flags, status, operator,
+  completed_at}]}`.
+- **Waiting** `wait=S` (at most 60): the answer comes as soon as there is
+  at least one entry or item matching the filter, or after S seconds with
+  an empty list. The handler is woken by the session's events, it does not
+  poll.
+- **Token**: with `serve --token-file F`, every `/api/` request needs
+  `Authorization: Bearer <token>` (the event stream also takes
+  `?token=`, as a browser's EventSource cannot set headers). The web UI
+  asks for the token once and keeps it in the browser. `GET /api/health`
+  (`{ok, version}`) needs no token, for monitoring.
+- **Autostart**: sessions with `autostart: true` start with the server, so
+  a server or container restart brings the test partner back.
+- **Container**: the `Dockerfile` builds a runtime image with only the
+  binary; data directory `/var/lib/lisbench`, HTTP on port 8770.

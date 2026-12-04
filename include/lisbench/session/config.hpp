@@ -48,10 +48,20 @@ private:
 enum class Unsolicited : std::uint8_t { accept, flag, ignore };
 enum class NoOrderReply : std::uint8_t { y_record, empty };
 
+// A specimen the order book starts with, and returns to on a reset.
+struct LisSpecimen {
+    std::string id{};
+    std::string patient_id{};
+    std::string patient_name{};
+    std::vector<std::string> tests{};
+    friend bool operator==(const LisSpecimen&, const LisSpecimen&) = default;
+};
+
 struct LisConfig {
     Unsolicited unsolicited{Unsolicited::flag};
     bool answer_queries{true};
     NoOrderReply no_order_reply{NoOrderReply::y_record};
+    std::vector<LisSpecimen> specimens{};
     friend bool operator==(const LisConfig&, const LisConfig&) = default;
 };
 
@@ -74,6 +84,7 @@ struct SessionConfig {
     SessionType type{SessionType::lis};
     std::string profile{};
     bool fast_timing{false};
+    bool autostart{false};  // started when `lisbench serve` starts
     std::vector<LinkConfig> links{};
     LisConfig lis{};
     DeviceConfig device{};

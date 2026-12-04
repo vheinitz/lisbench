@@ -221,7 +221,8 @@ std::expected<SessionConfig, std::string> parse_session(std::string_view yaml) {
     try {
         const auto root = YAML::Load(std::string{yaml});
         only_keys(root, "the session",
-                  {"lisbench", "name", "type", "profile", "timing", "links", "lis", "device"});
+                  {"lisbench", "name", "type", "profile", "timing", "autostart", "links", "lis",
+                   "device"});
         if (get<std::string>(root, "lisbench", "") != "session/1") {
             fail(root, "a session file starts with 'lisbench: session/1'");
         }
@@ -236,6 +237,7 @@ std::expected<SessionConfig, std::string> parse_session(std::string_view yaml) {
                          {"gateway", SessionType::gateway}});
         c.profile = get<std::string>(root, "profile", "");
         c.fast_timing = choice(root, "timing", false, {{"lis01-a2", false}, {"fast-test", true}});
+        c.autostart = get<bool>(root, "autostart", false);
         if (!root["links"] || root["links"].size() == 0) {
             fail(root, "a session needs at least one link");
         }
@@ -269,7 +271,7 @@ std::expected<SessionConfig, std::string> parse_session(std::string_view yaml) {
             if (c.type != SessionType::lis) {
                 fail(l, "'lis' belongs to a session of type lis");
             }
-            only_keys(l, "lis", {"unsolicited", "answer_queries", "no_order_reply"});
+            only_keys(l, "lis", {"unsolicited", "answer_queries", "no_order_reply", "specimens"});
             c.lis.unsolicited = choice(l, "unsolicited", Unsolicited::flag,
                                        {{"accept", Unsolicited::accept},
                                         {"flag", Unsolicited::flag},
@@ -278,6 +280,18 @@ std::expected<SessionConfig, std::string> parse_session(std::string_view yaml) {
             c.lis.no_order_reply =
                 choice(l, "no_order_reply", NoOrderReply::y_record,
                        {{"y-record", NoOrderReply::y_record}, {"empty", NoOrderReply::empty}});
+            std::set<std::string> ids;
+            for (const auto& n : l["specimens"]) {
+                only_keys(n, "a specimen", {"id", "patient_id", "patient_name", "tests"});
+                LisSpecimen s{.id = required<std::string>(n, "id"),
+                              .patient_id = get<std::string>(n, "patient_id", ""),
+                              .patient_name = get<std::string>(n, "patient_name", ""),
+                              .tests = get<std::vector<std::string>>(n, "tests", {})};
+                if (s.id.empty() || !ids.insert(s.id).second) {
+                    fail(n, std::format("specimen '{}' is empty or appears twice", s.id));
+                }
+                c.lis.specimens.push_back(std::move(s));
+            }
         }
         if (const auto d = root["device"]) {
             if (c.type != SessionType::device) {
@@ -338,6 +352,9 @@ std::string to_yaml(const SessionConfig& c) {
         out << YAML::Key << "profile" << YAML::Value << c.profile;
     }
     out << YAML::Key << "timing" << YAML::Value << (c.fast_timing ? "fast-test" : "lis01-a2");
+    if (c.autostart) {
+        out << YAML::Key << "autostart" << YAML::Value << true;
+    }
     out << YAML::Key << "links" << YAML::Value << YAML::BeginSeq;
     for (const auto& l : c.links) {
         out << YAML::BeginMap;
@@ -372,6 +389,20 @@ std::string to_yaml(const SessionConfig& c) {
         out << YAML::Key << "answer_queries" << YAML::Value << c.lis.answer_queries;
         out << YAML::Key << "no_order_reply" << YAML::Value
             << (c.lis.no_order_reply == NoOrderReply::y_record ? "y-record" : "empty");
+        if (!c.lis.specimens.empty()) {
+            out << YAML::Key << "specimens" << YAML::Value << YAML::BeginSeq;
+            for (const auto& s : c.lis.specimens) {
+                out << YAML::Flow << YAML::BeginMap << YAML::Key << "id" << YAML::Value << s.id;
+                if (!s.patient_id.empty()) {
+                    out << YAML::Key << "patient_id" << YAML::Value << s.patient_id;
+                }
+                if (!s.patient_name.empty()) {
+                    out << YAML::Key << "patient_name" << YAML::Value << s.patient_name;
+                }
+                out << YAML::Key << "tests" << YAML::Value << YAML::Flow << s.tests << YAML::EndMap;
+            }
+            out << YAML::EndSeq;
+        }
         out << YAML::EndMap;
     } else if (c.type == SessionType::device) {
         const auto& d = c.device;
@@ -425,12 +456,21 @@ nlohmann::json config_json(const SessionConfig& c) {
               {"type", to_string(c.type)},
               {"profile", c.profile},
               {"timing", c.fast_timing ? "fast-test" : "lis01-a2"},
+              {"autostart", c.autostart},
               {"links", std::move(links)}};
     if (c.type == SessionType::lis) {
         j["lis"] = {{"unsolicited", unsolicited_name(c.lis.unsolicited)},
                     {"answer_queries", c.lis.answer_queries},
                     {"no_order_reply",
                      c.lis.no_order_reply == NoOrderReply::y_record ? "y-record" : "empty"}};
+        json specimens = json::array();
+        for (const auto& s : c.lis.specimens) {
+            specimens.push_back({{"id", s.id},
+                                 {"patient_id", s.patient_id},
+                                 {"patient_name", s.patient_name},
+                                 {"tests", s.tests}});
+        }
+        j["lis"]["specimens"] = std::move(specimens);
     } else if (c.type == SessionType::device) {
         const auto& d = c.device;
         json specimens = d.specimens.empty() ? json{{"prefix", d.prefix}, {"start", d.start}}

@@ -7,6 +7,8 @@
 #include <asio.hpp>
 #include <nlohmann/json.hpp>
 
+#include <cstdint>
+#include <deque>
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -44,19 +46,42 @@ struct SessionStatus {
     std::size_t messages_out{0};
     std::string last_activity{};
     std::string last_problem{};
-    std::string error{};  // the file could not be read, or the start failed
+    std::string error{};           // the file could not be read, or the start failed
+    std::uint64_t reset_epoch{0};  // counts resets, so a client sees that its reset took effect
 };
 
 [[nodiscard]] nlohmann::json to_json(const SessionStatus& s);
 
 // Events: kind "status" (SessionStatus), "log" ({t, text, lines}), "book"
-// (the LIS order book), "specimens" (the instrument's recent specimens).
+// (the LIS order book), "specimens" (the instrument's recent specimens),
+// "message" (a journal entry, see Manager::messages), "reset" ({reset_epoch}).
 using EventSink = std::function<void(std::string_view session, std::string_view kind,
                                      const nlohmann::json& data)>;
 
 struct ManagerOptions {
     std::filesystem::path data_dir{};  // holds sessions/ and catalog.yaml
     std::vector<std::filesystem::path> profile_search{};
+    std::size_t journal_keep{5000};  // messages kept per session
+};
+
+struct ResetOptions {
+    // Also close the partner connections (listening ports stay open). Off by
+    // default: a partner that reconnects badly would fail the next test.
+    bool drop_connections{false};
+};
+
+// Which journal entries to return.
+struct MessageFilter {
+    std::uint64_t since{0};  // entries with a greater sequence number
+    std::string dir{};       // "in", "out" or empty for both
+    std::string link{};      // link role or empty for all
+};
+
+// Which order items to return.
+struct ItemFilter {
+    std::string specimen{};
+    std::string test{};
+    bool with_result{false};
 };
 
 class Instance;
@@ -84,7 +109,25 @@ public:
     std::expected<void, std::string> start(std::string_view name);
     void stop(std::string_view name);
     void stop_all();
+    // Starts every session whose file says autostart; the errors, by session.
+    std::vector<std::string> autostart();
     [[nodiscard]] bool running(std::string_view name) const;
+
+    // Back to the state the session file describes, running or not: the
+    // order book to the file's specimens, counters, log and journal empty,
+    // an instrument's specimen list from the start, gateway counters zero.
+    std::expected<void, std::string> reset(std::string_view name, ResetOptions options = {});
+    [[nodiscard]] std::uint64_t reset_epoch(std::string_view name) const;
+
+    // The message journal: every message received or sent, in order, with a
+    // sequence number that only grows (also across resets):
+    // {reset_epoch, last_seq, messages: [{seq, t, dir, link, complete, records:
+    //  [{type, text, fields: [[components of repeat 1], ...]}]}]}.
+    [[nodiscard]] std::expected<nlohmann::json, std::string> messages(
+        std::string_view name, const MessageFilter& filter) const;
+    // LIS sessions: order items as a flat list, newest state, with results.
+    [[nodiscard]] std::expected<nlohmann::json, std::string> items(std::string_view name,
+                                                                   const ItemFilter& filter) const;
     // Config, status, recent log and the type's state (order book / specimens).
     [[nodiscard]] std::expected<nlohmann::json, std::string> details(std::string_view name) const;
 
@@ -101,8 +144,16 @@ public:
     [[nodiscard]] const ManagerOptions& options() const noexcept { return options_; }
     [[nodiscard]] std::filesystem::path state_file(std::string_view name) const;
     void finished(std::string_view name);
+    void journal(std::string_view session, std::string_view dir, std::string_view link,
+                 const std::vector<std::string>& records, bool complete,
+                 const lis02::TextOptions& text);
 
 private:
+    struct Journal {
+        std::deque<nlohmann::json> entries{};
+        std::uint64_t epoch{0};
+    };
+
     [[nodiscard]] std::filesystem::path session_dir() const;
     [[nodiscard]] std::filesystem::path session_file(std::string_view name) const;
 
@@ -112,7 +163,15 @@ private:
     Catalog catalog_{};
     // No default member initializer: it would need the complete Instance here.
     std::map<std::string, std::unique_ptr<Instance>, std::less<>> instances_;
+    std::map<std::string, Journal, std::less<>> journals_{};
+    std::uint64_t last_seq_{0};
 };
+
+// The order book a LIS session starts with (the file's specimens).
+[[nodiscard]] std::expected<OrderBook, std::string> seed_book(const LisConfig& lis);
+// Order items as a flat list: [{specimen, patient_id, patient_name, test,
+// state, unsolicited, review, value, unit, flags, status, operator, completed_at}].
+[[nodiscard]] nlohmann::json item_list(const OrderBook& book, const ItemFilter& filter);
 
 // Order book of a LIS session as stored (empty if there is no state file).
 [[nodiscard]] std::expected<OrderBook, std::string> load_book(const std::filesystem::path& file);

@@ -197,7 +197,14 @@ function render(records) {
   draw();
 }
 
-fetch("/api/lis02/records")
+fetch("/api/lis02/records", {
+  headers: (() => {
+    const t = window.localStorage.getItem("lisbench.token");
+    /** @type {Record<string, string>} */
+    const headers = t ? { Authorization: `Bearer ${t}` } : {};
+    return headers;
+  })(),
+})
   .then((r) => r.json())
   .then(render)
   .catch((e) => {

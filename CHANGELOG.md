@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- API for test runners (spec 9.11): `POST /api/session/reset` returns a
+  session to the state its file describes (order book, counters, log,
+  journal; instrument list and gateway counters), running or not, with a
+  `reset_epoch` in status and answer. A message journal per session
+  (`GET /api/session/messages`, records with parsed fields, sequence
+  numbers that grow across resets) and the order items as a flat list
+  (`GET /api/session/results`, `/orders`). `wait=S` answers as soon as
+  something matching is there (long poll, woken by session events).
+- LIS session files may list the order book's starting `specimens`;
+  `autostart: true` starts a session with `lisbench serve`.
+- `serve --token-file`: optional API token (`Authorization: Bearer`, or
+  `?token=` for the event stream); the web UI asks for it once.
+  `GET /api/health` without token. Reset buttons in the web UI.
+- Session log keeps 5000 entries, as the specification says (was 500).
+- `Dockerfile` for a runtime image with the binary only.
 - Gateway (new session type): forwards whole messages between an
   instrument side and a LIS side that differ in transport and low-level
   protocol, e.g. a serial instrument with LIS01-A2 and a LIS on TCP

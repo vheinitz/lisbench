@@ -540,6 +540,8 @@ int run(int argc, char** argv) {
         ->capture_default_str();
     serve->add_option("--captures", serve_flags.captures,
                       "Directory for captures, message files (.astm) and scenarios (.yaml)");
+    serve->add_option("--token-file", serve_flags.token_file,
+                      "File whose first line is the API token (Authorization: Bearer ...)");
 
     cli::RunFlags run_flags;
     auto* run_cmd = app.add_subcommand(
