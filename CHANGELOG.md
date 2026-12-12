@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `POST /api/fetch` (spec 9.11): lisbench downloads a link from its own
+  host, e.g. an image URL a LIS received in a comment record, and reports
+  status, content type, size and the kind from the first bytes (PNG, JPEG,
+  ...). Only `http://`, only into networks given with
+  `serve --fetch-allow NETWORK`; without it the route is off (403).
 - API for test runners (spec 9.11): `POST /api/session/reset` returns a
   session to the state its file describes (order book, counters, log,
   journal; instrument list and gateway counters), running or not, with a

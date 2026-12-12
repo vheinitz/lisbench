@@ -479,3 +479,21 @@ starts from a known state, and waits for messages instead of sleeping.
   a server or container restart brings the test partner back.
 - **Container**: the `Dockerfile` builds a runtime image with only the
   binary; data directory `/var/lib/lisbench`, HTTP on port 8770.
+- **Fetching links** (added 2026-12-11) `POST /api/fetch {url, timeout_ms?,
+  max_bytes?}`: lisbench downloads the URL itself, from the host it runs on.
+  A LIS often receives links in comment records, for example to images an
+  instrument serves over HTTP; the test checks that the LIS host really
+  reaches them (firewall, the address in the link, access lists on the
+  server). Only `http://`; HTTP/1.0 request, so the answer is never
+  chunked. Answer: `{url, address, status, content_type, bytes,
+  content_length, kind, truncated, error, elapsed_ms}`; `status` 0 with an
+  `error` when no HTTP answer came (refused, timeout, network not
+  allowed); `kind` from the first bytes: `png`, `jpeg`, `gif`, `bmp`,
+  `tiff`, `pdf`, `empty` or `other`. Limits: `timeout_ms` 1 to 60000
+  (default 10000, the whole fetch), `max_bytes` up to 256 MiB (default
+  32 MiB, `truncated` when reached; the rest is not read).
+  Off unless the server is started with `--fetch-allow NETWORK`
+  (repeatable, `192.168.100.0/24`, a single address, IPv6 too): without it
+  the route answers 403, and only addresses inside these networks are
+  connected to (every resolved address is checked). Whoever reaches the API
+  must not be able to use lisbench to look into other networks.

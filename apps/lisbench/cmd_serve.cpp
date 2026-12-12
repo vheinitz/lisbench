@@ -62,15 +62,27 @@ int cmd_serve(const ServeFlags& flags) {
         }
     }
 
+    std::vector<web::AllowedNet> fetch_allow;
+    for (const auto& n : flags.fetch_allow) {
+        auto net = web::parse_allowed_net(n);
+        if (!net) {
+            println(stderr, "serve: --fetch-allow {}", net.error());
+            return 2;
+        }
+        fetch_allow.push_back(*net);
+    }
+
     asio::io_context io;
     web::Server server{
         io.get_executor(), {address, static_cast<std::uint16_t>(port)}, {.token = token}};
     for (const auto& a : web::assets()) {
         server.file(std::string{a.path}, std::string{a.content_type}, a.data);
     }
-    web::App app{
-        server,
-        {.version = LISBENCH_VERSION, .data_dir = data, .profile_search = profile_search_path()}};
+    web::App app{server,
+                 {.version = LISBENCH_VERSION,
+                  .data_dir = data,
+                  .profile_search = profile_search_path(),
+                  .fetch_allow = std::move(fetch_allow)}};
 
     println("lisbench {} web UI on http://{}:{}/", LISBENCH_VERSION,
             address.is_unspecified() ? "<this host>" : address.to_string(), server.port());

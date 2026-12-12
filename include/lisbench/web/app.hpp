@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "lisbench/web/fetch.hpp"
 #include "lisbench/web/server.hpp"
 
 namespace lisbench::web {
@@ -29,6 +30,8 @@ struct AppOptions {
     std::string version{};
     std::filesystem::path data_dir{};  // empty: no captures and files
     std::vector<std::filesystem::path> profile_search{};
+    // POST /api/fetch may reach these networks; empty: the route answers 403.
+    std::vector<AllowedNet> fetch_allow{};
 };
 
 class App {

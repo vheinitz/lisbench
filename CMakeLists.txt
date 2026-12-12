@@ -106,6 +106,7 @@ target_link_libraries(lisbench_session PUBLIC lisbench::core lisbench::io nlohma
 add_library(lisbench_web
   src/web/http.cpp
   src/web/server.cpp
+  src/web/fetch.cpp
 )
 add_library(lisbench::web ALIAS lisbench_web)
 target_link_libraries(lisbench_web PUBLIC lisbench::core asio PRIVATE lisbench_warnings)

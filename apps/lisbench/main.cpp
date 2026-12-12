@@ -542,6 +542,9 @@ int run(int argc, char** argv) {
                       "Directory for captures, message files (.astm) and scenarios (.yaml)");
     serve->add_option("--token-file", serve_flags.token_file,
                       "File whose first line is the API token (Authorization: Bearer ...)");
+    serve->add_option("--fetch-allow", serve_flags.fetch_allow,
+                      "Network POST /api/fetch may download from, e.g. 192.168.100.0/24 "
+                      "(repeatable; without it the route is off)");
 
     cli::RunFlags run_flags;
     auto* run_cmd = app.add_subcommand(

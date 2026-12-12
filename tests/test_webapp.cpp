@@ -412,3 +412,90 @@ device: {{mode: host-query, specimens: [S-1], interval: 100ms, query_timeout: 5s
     CHECK(r["not lis"].status == 400);
     fs::remove_all(dir);
 }
+
+TEST_CASE("web API: a test runner fetches a link from this host, only into allowed networks") {
+    asio::io_context io;
+    // A one-shot image server: answers every connection with a small PNG.
+    asio::ip::tcp::acceptor images{io, {asio::ip::make_address("127.0.0.1"), 0}};
+    const std::string png = std::string{"\x89PNG\r\n\x1a\n", 8} + std::string(200, 'p');
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            while (true) {
+                auto [ec, s] = co_await images.async_accept(asio::as_tuple(asio::use_awaitable));
+                if (ec) {
+                    co_return;
+                }
+                std::array<char, 2048> buf{};
+                (void)co_await s.async_read_some(asio::buffer(buf),
+                                                 asio::as_tuple(asio::use_awaitable));
+                const auto out = std::format(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\r\n{}",
+                    png.size(), png);
+                (void)co_await asio::async_write(s, asio::buffer(out),
+                                                 asio::as_tuple(asio::use_awaitable));
+            }
+        },
+        asio::detached);
+    const auto url = std::format("http://127.0.0.1:{}/x.png", images.local_endpoint().port());
+
+    const std::string token = "0123456789abcdef-test";
+    web::Server open{io.get_executor(), {asio::ip::make_address("127.0.0.1"), 0}, {.token = token}};
+    web::App open_app{open,
+                      {.version = "test",
+                       .data_dir = {},
+                       .profile_search = {},
+                       .fetch_allow = {web::parse_allowed_net("127.0.0.0/8").value()}}};
+    web::Server closed{io.get_executor(), {asio::ip::make_address("127.0.0.1"), 0}, {}};
+    web::App closed_app{closed, {.version = "test", .data_dir = {}, .profile_search = {}}};
+    web::Server other{io.get_executor(), {asio::ip::make_address("127.0.0.1"), 0}, {}};
+    web::App other_app{other,
+                       {.version = "test",
+                        .data_dir = {},
+                        .profile_search = {},
+                        .fetch_allow = {web::parse_allowed_net("10.0.0.0/8").value()}}};
+    for (auto* s : {&open, &closed, &other}) {
+        asio::co_spawn(io, s->run(), asio::detached);
+    }
+    const std::string auth = std::format("Authorization: Bearer {}\r\n", token);
+    // Bodies built outside the coroutine: GCC 13 crashes on json temporaries inside it.
+    const json get_image = {{"url", url}};
+    const json get_https = {{"url", "https://127.0.0.1/x"}};
+    const json zero_timeout = {{"url", url}, {"timeout_ms", 0}};
+    const auto stop_all = [&] {
+        images.close();
+        open.stop();
+        closed.stop();
+        other.stop();
+    };
+    std::map<std::string, Reply> r;
+    asio::co_spawn(
+        io,
+        [&]() -> asio::awaitable<void> {
+            r["no token"] = co_await http(open.port(), "POST", "/api/fetch", get_image);
+            r["image"] = co_await http(open.port(), "POST", "/api/fetch", get_image, auth);
+            r["https"] = co_await http(open.port(), "POST", "/api/fetch", get_https, auth);
+            r["bad timeout"] = co_await http(open.port(), "POST", "/api/fetch", zero_timeout, auth);
+            r["off"] = co_await http(closed.port(), "POST", "/api/fetch", get_image);
+            r["other net"] = co_await http(other.port(), "POST", "/api/fetch", get_image);
+            stop_all();
+        },
+        asio::detached);
+    io.run_for(20s);
+
+    CHECK(r["no token"].status == 401);
+    CHECK(r["image"].status == 200);
+    CHECK(r["image"].body["status"] == 200);
+    CHECK(r["image"].body["kind"] == "png");
+    CHECK(r["image"].body["content_type"] == "image/png");
+    CHECK(r["image"].body["bytes"] == png.size());
+    CHECK(r["image"].body["error"] == "");
+    CHECK(r["image"].body["url"] == url);
+    CHECK(r["https"].status == 400);
+    CHECK(r["bad timeout"].status == 400);
+    CHECK(r["off"].status == 403);
+    // the fetch is refused, the API call itself succeeds and says why
+    CHECK(r["other net"].status == 200);
+    CHECK(r["other net"].body["status"] == 0);
+    CHECK(r["other net"].body["error"].get<std::string>().contains("not in the allowed networks"));
+}

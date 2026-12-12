@@ -22,6 +22,7 @@ add_executable(lisbench_tests
   test_profile.cpp
   test_conform.cpp
   test_web.cpp
+  test_fetch.cpp
   test_webapp.cpp
   test_session.cpp
 )

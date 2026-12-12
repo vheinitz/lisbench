@@ -796,7 +796,56 @@ struct App::State {
                      });
     }
 
+    // POST routes whose handler waits (I/O); the coroutine owns the body.
+    void post_async(std::string path, std::function<asio::awaitable<Response>(json)> fn) {
+        server.route("POST", std::move(path),
+                     // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines)
+                     [fn = std::move(fn)](Request r) -> asio::awaitable<Response> {
+                         auto body =
+                             r.body.empty() ? json::object() : json::parse(r.body, nullptr, false);
+                         if (body.is_discarded() || !body.is_object()) {
+                             co_return error(400, "the body must be a JSON object");
+                         }
+                         try {
+                             co_return co_await fn(std::move(body));
+                         } catch (const std::invalid_argument& e) {
+                             co_return error(400, e.what());
+                         }
+                     });
+    }
+
+    // POST /api/fetch {url, timeout_ms?, max_bytes?}: the URL fetched from this host.
+    asio::awaitable<Response> fetch_url(json body) {
+        if (options.fetch_allow.empty()) {
+            co_return error(403, "fetching is off; start the server with --fetch-allow NETWORK");
+        }
+        const auto text = field<std::string>(body, "url", "");
+        const auto url = parse_http_url(text);
+        if (!url) {
+            co_return error(400, url.error());
+        }
+        const auto timeout_ms = field<int>(body, "timeout_ms", 10'000);
+        const auto max_bytes = field<std::int64_t>(body, "max_bytes", std::int64_t{32} << 20);
+        if (timeout_ms < 1 || timeout_ms > max_wait_s * 1000 || max_bytes < 1 ||
+            max_bytes > (std::int64_t{256} << 20)) {
+            co_return error(400, "timeout_ms must be 1 to 60000, max_bytes 1 to 256 MiB");
+        }
+        const auto r = co_await fetch(*url, text, options.fetch_allow,
+                                      {.timeout = std::chrono::milliseconds{timeout_ms},
+                                       .max_bytes = static_cast<std::size_t>(max_bytes)});
+        json out{{"url", r.url},       {"address", r.address},
+                 {"status", r.status}, {"content_type", r.content_type},
+                 {"bytes", r.bytes},   {"content_length", nullptr},
+                 {"kind", r.kind},     {"truncated", r.truncated},
+                 {"error", r.error},   {"elapsed_ms", r.elapsed.count()}};
+        if (r.content_length) {
+            out["content_length"] = *r.content_length;
+        }
+        co_return json_response(out.dump());
+    }
+
     void install() {
+        post_async("/api/fetch", [this](json b) { return fetch_url(std::move(b)); });
         const auto post = [this](std::string path, std::function<Response(const json&)> fn) {
             // The handler lives in the server's route table as long as the server.
             server.route("POST", std::move(path),
