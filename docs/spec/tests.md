@@ -126,6 +126,17 @@ stays open. In Chrome: sessions created in the editor, orders added in the
 LIS tab, results shown live. On the Uno (host-query build): Q, O, R to final
 and a skipped specimen without an order.
 
+## 10a. Rule-based scenarios
+
+test_rules.cpp: wrong scenario files are refused with a reason; the example
+files are valid; every reaction over a TCP connection against a correct
+partner (requests ignored and refused, frames refused, lost, late, damaged,
+oversized, message broken off, connection cut on connecting and in a
+message, queries unanswered, answered late and with other records); the
+counts in the report; `times: 0`; a reset, a stop and a new scenario end the
+old one. test_webapp.cpp: activating from a file and from the request,
+waiting for the report, wrong requests.
+
 ## 11. Later releases
 
 - hardware-in-the-loop job on a self-hosted runner: Arduino/ESP32 simulator

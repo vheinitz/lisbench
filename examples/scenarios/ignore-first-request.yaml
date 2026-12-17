@@ -1,0 +1,7 @@
+# The LIS does not answer the first two requests (ENQ) and is back for the third.
+# Expected of the partner: it waits for its timeout, tries again, loses nothing.
+lisbench: rules/1
+name: ignore the first two requests
+rules:
+  - {id: silent, on: enq, first: 2, do: ignore}
+  - {id: results, on: message, where: "R.value != ''", times: 1}   # once, not twice

@@ -52,6 +52,15 @@ std::string_view to_string(FaultAction a) noexcept {
     return action_names.at(static_cast<std::size_t>(a));
 }
 
+void corrupt(bytes& unit) {
+    if (FaultFilter::classify(unit) == FaultTarget::frame && unit.size() >= lis01::frame_overhead) {
+        auto& digit = unit[unit.size() - 3];
+        digit = digit == std::byte{'0'} ? std::byte{'1'} : std::byte{'0'};
+    } else {
+        unit = bytes{std::byte{'?'}};
+    }
+}
+
 FaultFilter::FaultFilter(std::vector<Fault> faults) : faults_{std::move(faults)} {}
 
 std::optional<FaultTarget> FaultFilter::classify(bytes_view data) noexcept {
@@ -89,16 +98,7 @@ std::optional<Outgoing> FaultFilter::apply(bytes data) {
     switch (it->action) {
         case FaultAction::drop: return std::nullopt;
         case FaultAction::nak: out.data = bytes{lis01::ctl::nak}; break;
-        case FaultAction::corrupt:
-            if (*target == FaultTarget::frame && out.data.size() >= lis01::frame_overhead) {
-                // Change the second checksum digit: the frame stays well formed
-                // and only the checksum check can catch it.
-                auto& digit = out.data[out.data.size() - 3];
-                digit = digit == std::byte{'0'} ? std::byte{'1'} : std::byte{'0'};
-            } else {
-                out.data = bytes{std::byte{'?'}};
-            }
-            break;
+        case FaultAction::corrupt: io::corrupt(out.data); break;
         case FaultAction::delay: out.delay = it->delay; break;
     }
     return out;

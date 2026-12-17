@@ -1,0 +1,7 @@
+# Active: 2 s after activation the LIS sends the orders of its order book, and
+# one frame arrives damaged.
+lisbench: rules/1
+name: orders with a damaged frame
+start: {after: 2s, send: orders}
+rules:
+  - {id: damaged, on: send_frame, frame: 2, nth: 1, do: corrupt}

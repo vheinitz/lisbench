@@ -1,0 +1,5 @@
+# The reply to the second frame comes after the partner's timeout (15 s).
+lisbench: rules/1
+name: late reply
+rules:
+  - {id: late, on: frame, frame: 2, nth: 1, do: delay, for: 20s}

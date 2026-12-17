@@ -1,0 +1,7 @@
+# Active: the LIS breaks off in the middle of its message (EOT instead of frame 3).
+# The partner must not use the incomplete message. 'start' reports "cancelled".
+lisbench: rules/1
+name: message cut off
+start: {after: 1s, send: orders}
+rules:
+  - {id: cut, on: send_frame, frame: 3, nth: 1, do: abort}

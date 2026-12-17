@@ -7,6 +7,11 @@
   status, content type, size and the kind from the first bytes (PNG, JPEG,
   ...). Only `http://`, only into networks given with
   `serve --fetch-allow NETWORK`; without it the route is off (403).
+- Rule-based scenarios (spec 9.12): a test activates a scenario on a running
+  session, and the session then misbehaves by rules (requests ignored,
+  refused, answered late, connection cut, damaged, oversized or broken-off
+  messages), waiting for the partner or sending first. A report tells per
+  rule what happened. Examples in `examples/scenarios/`.
 - API for test runners (spec 9.11): `POST /api/session/reset` returns a
   session to the state its file describes (order book, counters, log,
   journal; instrument list and gateway counters), running or not, with a

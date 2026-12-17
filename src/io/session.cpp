@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <format>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 
@@ -113,6 +114,7 @@ void Session::stop() {
 lis01::MessageId Session::submit(const lis01::Message& message) {
     lis01::Events ev;
     const auto id = with_link([&](auto& l) { return l.submit(message, ev); });
+    unfinished_.push_back(id);
     if (closing_) {
         with_link([&](auto& l) { l.cancel(id, ev); });
     }
@@ -160,6 +162,9 @@ asio::awaitable<void> Session::read_loop() {
                                         .at = std::chrono::system_clock::now(),
                                         .data = bytes(data.begin(), data.end()),
                                         .fault = std::nullopt});
+        }
+        if (handlers_.on_unit && since_reply_.size() < (std::size_t{1} << 16)) {
+            since_reply_.insert(since_reply_.end(), data.begin(), data.end());
         }
         lis01::Events ev;
         with_link([&](auto& l) { l.on_bytes(data, ev); });
@@ -229,7 +234,8 @@ void Session::dispatch(const lis01::Events& events) {
     for (const auto& e : events) {
         std::visit(overloaded{
                        [this](const lis01::ev::Send& s) {
-                           if (auto out = faults_.apply(s.data)) {
+                           auto out = faults_.apply(s.data);
+                           if (out && intervene(*out)) {
                                write_queue_.push_back(std::move(*out));
                                write_wake_.cancel();
                            }
@@ -244,6 +250,7 @@ void Session::dispatch(const lis01::Events& events) {
                        },
                        [this](const lis01::ev::SendFinished& f) {
                            results_[f.id] = f.outcome;
+                           std::erase(unfinished_, f.id);
                            notify();
                        },
                        [this](const lis01::ev::RecordReceived& r) { records_.push_back(r.record); },
@@ -268,6 +275,89 @@ void Session::dispatch(const lis01::Events& events) {
                    },
                    e);
     }
+    if (std::exchange(abort_, false) && !unfinished_.empty()) {
+        lis01::Events ev;  // the link ends the transfer with EOT
+        with_link([&](auto& l) { l.cancel(unfinished_.front(), ev); });
+        dispatch(ev);
+    }
+}
+
+bool Session::intervene(Outgoing& out) {
+    const auto target = FaultFilter::classify(out.data);
+    if (!handlers_.on_unit || !target || !std::holds_alternative<lis01::Link>(link_)) {
+        return true;
+    }
+    Unit unit;
+    switch (*target) {
+        case FaultTarget::nak: since_reply_.clear(); return true;
+        case FaultTarget::ack: {
+            const auto in = std::exchange(since_reply_, {});
+            if (!in.empty() && in.back() == lis01::ctl::enq) {
+                unit.kind = Unit::Kind::reply_to_enq;
+                frame_in_ = 0;
+                last_in_.clear();
+            } else {
+                unit.kind = Unit::Kind::reply_to_frame;
+                if (in != last_in_) {
+                    ++frame_in_;
+                    last_in_ = in;
+                }
+                unit.frame = frame_in_;
+            }
+            break;
+        }
+        case FaultTarget::enq:
+            unit.kind = Unit::Kind::enq;
+            frame_out_ = 0;
+            last_out_.clear();
+            break;
+        case FaultTarget::eot: unit.kind = Unit::Kind::eot; break;
+        case FaultTarget::frame:
+            unit.kind = Unit::Kind::frame;
+            if (out.data != last_out_) {
+                ++frame_out_;
+                last_out_ = out.data;
+            }
+            unit.frame = frame_out_;
+            break;
+    }
+    const auto i = handlers_.on_unit(unit);
+    if (!i) {
+        return true;
+    }
+    switch (i->action) {
+        case Intervention::Action::drop: return false;
+        case Intervention::Action::nak: out.data = bytes{lis01::ctl::nak}; return true;
+        case Intervention::Action::corrupt: corrupt(out.data); return true;
+        case Intervention::Action::delay: out.delay += i->delay; return true;
+        case Intervention::Action::oversize: out.data = oversized(out.data, i->size); return true;
+        case Intervention::Action::abort: abort_ = true; return false;
+        case Intervention::Action::disconnect: stop(); return false;
+    }
+    return true;
+}
+
+bytes oversized(bytes_view frame, std::size_t text_size) {
+    // STX FN text [CR] ETB|ETX C1 C2 CR LF
+    constexpr std::size_t tail = 5;
+    if (frame.size() < lis01::frame_overhead) {
+        return {frame.begin(), frame.end()};
+    }
+    bytes out(frame.begin(), frame.end() - tail);
+    const auto text = out.size() - 2;
+    const bool cr = text > 0 && out.back() == std::byte{'\r'};
+    if (text < text_size) {
+        out.insert(out.end() - (cr ? 1 : 0), text_size - text, std::byte{'X'});
+    }
+    out.push_back(frame[frame.size() - tail]);
+    unsigned sum = 0;
+    for (const auto b : out | std::views::drop(1)) {
+        sum += std::to_integer<unsigned>(b);
+    }
+    for (const auto c : std::format("{:02X}\r\n", sum % 256)) {
+        out.push_back(static_cast<std::byte>(c));
+    }
+    return out;
 }
 
 asio::awaitable<Stream> connect(Endpoint endpoint) {

@@ -1,0 +1,5 @@
+# Queries are received and acknowledged, but the first one gets no answer.
+lisbench: rules/1
+name: no answer to the first query
+rules:
+  - {id: silent, on: query, nth: 1, do: ignore}

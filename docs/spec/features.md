@@ -497,3 +497,82 @@ starts from a known state, and waits for messages instead of sleeping.
   the route answers 403, and only addresses inside these networks are
   connected to (every resolved address is checked). Whoever reaches the API
   must not be able to use lisbench to look into other networks.
+
+### 9.12 Rule-based scenarios
+
+Added 2026-12-17. A test of an interface wants a partner that is faulty in
+one particular way. A fixed list of messages (`lisbench sim`, section 4)
+does not fit: it breaks as soon as the tested program sends in another
+order or repeats a message. Here the session keeps working as usual (it
+answers queries, takes results, sends orders), and **rules** say where it
+deviates. A test activates one scenario, drives the tested program, and
+reads the report.
+
+- **Passive**: without `start`, the session waits and reacts.
+- **Active**: with `start`, it sends first, a given time after activation
+  and as soon as the link is connected.
+
+```yaml
+lisbench: rules/1
+name: third request succeeds
+start: {after: 2s, send: orders}      # active; or records: [...] / file: x.astm, size: N
+rules:
+  - {id: silent, on: enq, first: 2, do: ignore}
+  - {id: late, on: frame, frame: 2, nth: 1, do: delay, for: 20s}
+  - {id: once, on: message, where: ["O.specimen_id == S-1", "R.value != ''"], times: 1}
+```
+
+| `on` | Event | `do` besides `note` and `disconnect` |
+|---|---|---|
+| `connect` | the partner connected | |
+| `enq` | the partner asks to send | `ignore`, `nak`, `delay` |
+| `frame` | a frame of the partner, also a repeated one | `ignore`, `nak`, `delay` |
+| `message` | a complete message of the partner | `ignore`, `delay`, `reply` |
+| `query` | a complete message with a Q record | `ignore`, `delay`, `reply` |
+| `send` | the session wants to send a message | `ignore`, `delay` |
+| `send_frame` | the session sends a frame | `ignore`, `delay`, `corrupt`, `oversize`, `abort` |
+
+| `do` | Effect |
+|---|---|
+| `note` (default) | only counts |
+| `ignore` | no ACK; a message is acknowledged but not processed (a query gets no answer); `send`: not sent; `send_frame`: lost on the way |
+| `nak` | refused |
+| `delay`, `for: 5s` | the ACK, the processing or the sending comes later |
+| `disconnect` | the connection is closed: instead of the ACK or the frame, after a `message` |
+| `reply`, `records`/`file`, `size`, `for` | processed as usual, and these records are sent |
+| `corrupt` | wrong checksum |
+| `oversize`, `size: 1000` | a frame with that much text; LIS01-A2 allows 240 characters |
+| `abort` | EOT instead of the frame: the message stays incomplete |
+
+- **Which events**: `link` (link role), `frame: N` (only the N-th frame of a
+  message), `where` (watch expressions; each must hold for at least one
+  record). Of the matching ones, all, or `nth: 2` / `nth: [1, 3]`,
+  `first: N`, `every: N`.
+- Every matching rule counts an event. If several could act, the first in
+  the file does; `note` rules always count besides.
+- **`times`**: how often the rule must act: `times: 1` exactly,
+  `{min: 1, max: 3}`, `times: 0` for what must not happen. Without it: at
+  least the events named by `nth` or `first`, otherwise at least one.
+- `size` for records: comment records are added until the message has that
+  many bytes. The message stays correct, it is only large.
+- `enq`, `frame` and `send_frame` need LIS01-A2. Not for gateways.
+
+**API** (token as in 9.11). One scenario per session at a time:
+
+- `POST /api/session/scenario {name, file | scenario, reset?, drop_connections?}`
+  activates. `file` is in `scenarios/` of the data directory, `scenario` the
+  YAML text or the same as a JSON object. The session is reset first (9.11)
+  unless `reset` is false. The answer is the report.
+- `GET /api/session/scenario?name=&wait=S` the report. With `wait` it comes
+  as soon as nothing is missing any more. For "must not happen", let the
+  time pass and read it then.
+- `POST /api/session/scenario/stop {name}`, a reset or another scenario end
+  it. The last report stays readable until the session stops.
+
+Report: `{scenario, active, mode, done, ok, start: {state, text}, rules:
+[{id, on, do, seen, acted, expected, ok}], events: [{t, rule, text}]}`.
+`done`: every rule has acted often enough and `start` has ended; `ok`: done,
+nothing too often, and the start message was delivered.
+
+A rule set for another product needs only its session file and its
+scenarios: nothing here depends on the program under test.

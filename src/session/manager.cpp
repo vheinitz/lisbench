@@ -198,6 +198,15 @@ public:
     void on_transfer(OnTransfer f) { on_transfer_ = std::move(f); }
     void on_warning(std::function<void(const std::string&)> f) { on_warning_ = std::move(f); }
     void on_note(std::function<void(const std::string&)> f) { on_note_ = std::move(f); }
+    // Rule-based scenarios: units on the wire, a new connection (false: close
+    // it) and a message about to be sent (an error: it is not sent).
+    struct Hooks {
+        std::function<std::optional<io::Intervention>(const io::Unit&)> unit;
+        std::function<bool()> connected;
+        std::function<std::expected<milliseconds, std::string>(const std::vector<std::string>&)>
+            send;
+    };
+    void hooks(Hooks h) { hooks_ = std::move(h); }
     // Kept across reconnects.
     void set_receiver_ready(bool ready) {
         ready_ = ready;
@@ -251,6 +260,7 @@ public:
                     stream.emplace(co_await io::connect(endpoint));
                 }
                 io::SessionHandlers handlers;
+                handlers.on_unit = [this](const io::Unit& u) { return hooks_.unit(u); };
                 handlers.on_transfer = [this](const io::Transfer& t) {
                     if (on_transfer_) {
                         on_transfer_(t);
@@ -270,6 +280,9 @@ public:
                 session_->set_receiver_ready(ready_);
                 set(LinkState::connected, "");
                 const auto keep = session_;  // a sender may still hold it after the close
+                if (!hooks_.connected()) {
+                    keep->stop();
+                }
                 co_await keep->run();
                 session_.reset();
                 set(LinkState::closed, "partner closed the connection");
@@ -300,6 +313,13 @@ public:
         const auto s = session_;
         if (!s) {
             co_return std::unexpected(std::format("link {} is not connected", config_.role));
+        }
+        const auto hold = hooks_.send(records);
+        if (!hold) {
+            co_return std::unexpected(hold.error());
+        }
+        if (hold->count() > 0) {
+            co_await sleep_for(*hold);
         }
         const auto outcome = co_await s->send(message_of(records));
         if (outcome != lis01::Outcome::delivered) {
@@ -358,6 +378,7 @@ private:
     asio::steady_timer stop_timer_;
     std::function<void()> changed_;
     OnTransfer on_transfer_{};
+    Hooks hooks_{};
     std::function<void(const std::string&)> on_warning_{};
     std::function<void(const std::string&)> on_note_{};
     std::optional<asio::ip::tcp::acceptor> acceptor_{};
@@ -397,6 +418,7 @@ public:
                     links_changed();
                     publish_status();
                 }));
+            install_hooks(*links_.back());
         }
         wake_.expires_at(asio::steady_timer::time_point::max());
     }
@@ -460,10 +482,56 @@ public:
                 l->drop();
             }
         }
+        deactivate();
         reset_type();
         log("reset to the session file's state");
         publish_status();
     }
+    std::expected<void, std::string> activate(RuleScenario s) {
+        for (const auto& r : s.rules) {
+            const bool wire =
+                r.on == RuleEvent::enq || r.on == RuleEvent::frame || r.on == RuleEvent::send_frame;
+            if (!r.link.empty() && !has_link(r.link)) {
+                return std::unexpected(std::format("{}: no link '{}'", r.id, r.link));
+            }
+            if (wire && std::ranges::any_of(links_, [&r](const auto& l) {
+                    return (r.link.empty() || l->status().role == r.link) &&
+                           l->low_level() != LowLevel::lis01_a2;
+                })) {
+                return std::unexpected(
+                    std::format("{}: ENQ and frames exist with LIS01-A2 only", r.id));
+            }
+        }
+        if (s.start && s.start->orders && config_.type != SessionType::lis) {
+            return std::unexpected("'send: orders' needs a LIS session");
+        }
+        if (s.start && !s.start->link.empty() && !has_link(s.start->link)) {
+            return std::unexpected(std::format("start: no link '{}'", s.start->link));
+        }
+        deactivate();
+        log(std::format("scenario '{}' activated ({})", s.name, s.start ? "active" : "passive"));
+        engine_ = std::make_shared<RuleEngine>(std::move(s));
+        active_ = true;
+        last_report_.clear();
+        if (engine_->scenario().start) {
+            asio::co_spawn(m_executor(), start_scenario(engine_, alive_), asio::detached);
+        }
+        rules_changed();
+        return {};
+    }
+    void deactivate() {
+        if (active_) {
+            active_ = false;
+            log(std::format("scenario '{}' ended", engine_->scenario().name));
+            rules_changed();
+        }
+    }
+    [[nodiscard]] json scenario_report() const {
+        auto j = engine_ ? engine_->report() : json{{"scenario", nullptr}};
+        j["active"] = active_;
+        return j;
+    }
+
     [[nodiscard]] const SessionConfig& config() const noexcept { return config_; }
     [[nodiscard]] json recent_log() const {
         json out = json::array();
@@ -484,6 +552,52 @@ protected:
                  const std::vector<std::string>& records, bool complete = true) {
         manager_.journal(config_.name, dir, link, records, complete, text_);
     }
+    // A complete message arrived: the rules decide whether 'process' runs, now
+    // or later, and whether something else is sent.
+    void react(LinkRunner& from, const io::Transfer& t, std::function<void()> process) {
+        const Rule* rule = nullptr;
+        if (active_ && t.complete) {
+            const auto m = lis02::parse(record_texts(t), {.text = text_, .strict = false});
+            RuleInput in{
+                .on = RuleEvent::message, .link = from.status().role, .message = m ? &*m : nullptr};
+            rule = engine_->match(in);
+            if (std::ranges::any_of(t.records, [](const bytes& r) {
+                    return !r.empty() && r.front() == std::byte{'Q'};
+                })) {
+                in.on = RuleEvent::query;
+                const auto* q = engine_->match(in);
+                rule = q != nullptr ? q : rule;  // the narrower event
+            }
+            rules_changed();
+        }
+        if (rule == nullptr) {
+            process();
+            return;
+        }
+        log(std::format("scenario, {}: {}", rule->id, to_string(rule->action)));
+        switch (rule->action) {
+            case RuleAction::ignore: return;
+            case RuleAction::delay:
+                asio::co_spawn(m_executor(),
+                               later(rule->delay, std::move(process), engine_, alive_),
+                               asio::detached);
+                return;
+            case RuleAction::reply:
+                process();
+                asio::co_spawn(m_executor(), reply(from, *rule, engine_, alive_), asio::detached);
+                return;
+            case RuleAction::disconnect:
+                process();
+                from.drop();
+                return;
+            default: process();
+        }
+    }
+    // Sends the new orders; only LIS sessions have some.
+    virtual asio::awaitable<std::expected<void, std::string>> send_new_orders() {
+        co_return std::unexpected("no order book");
+    }
+
     static std::vector<std::string> record_texts(const io::Transfer& t) {
         std::vector<std::string> out;
         out.reserve(t.records.size());
@@ -568,9 +682,147 @@ protected:
     // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 
 private:
+    using Alive = std::weak_ptr<const bool>;  // expired: the instance is gone
+    using Engine = std::shared_ptr<RuleEngine>;
+
+    [[nodiscard]] bool has_link(std::string_view role) const {
+        return std::ranges::any_of(links_,
+                                   [role](const auto& l) { return l->status().role == role; });
+    }
+    [[nodiscard]] bool current(const Engine& e) const { return active_ && engine_ == e; }
+
+    void rules_changed() {
+        auto j = scenario_report();
+        j.erase("events");
+        if (auto text = j.dump(); text != last_report_) {
+            last_report_ = std::move(text);
+            manager_.publish(config_.name, "scenario", j);
+        }
+    }
+
+    const Rule* match(const RuleInput& in) {
+        if (!active_) {
+            return nullptr;
+        }
+        const auto* rule = engine_->match(in);
+        if (rule != nullptr) {
+            log(std::format("scenario, {}: {}", rule->id, to_string(rule->action)));
+        }
+        rules_changed();
+        return rule;
+    }
+
+    void install_hooks(LinkRunner& l) {
+        l.hooks({
+            .unit = [this, &l](const io::Unit& u) { return on_unit(l, u); },
+            .connected =
+                [this, &l] {
+                    return match({.on = RuleEvent::connect, .link = l.status().role}) == nullptr;
+                },
+            .send = [this, &l](const std::vector<std::string>& records)
+                -> std::expected<milliseconds, std::string> {
+                const auto m = active_
+                                   ? lis02::parse(records, {.text = text_, .strict = false})
+                                   : std::expected<lis02::Message, lis02::Error>{lis02::Message{}};
+                const auto* r = match(
+                    {.on = RuleEvent::send, .link = l.status().role, .message = m ? &*m : nullptr});
+                if (r == nullptr) {
+                    return milliseconds{0};
+                }
+                if (r->action == RuleAction::delay) {
+                    return r->delay;
+                }
+                if (r->action == RuleAction::disconnect) {
+                    l.drop();
+                }
+                return std::unexpected(std::format("held back by the scenario ({})", r->id));
+            },
+        });
+    }
+
+    std::optional<io::Intervention> on_unit(const LinkRunner& l, const io::Unit& u) {
+        RuleInput in{.link = l.status().role, .frame = u.frame};
+        switch (u.kind) {
+            case io::Unit::Kind::reply_to_enq: in.on = RuleEvent::enq; break;
+            case io::Unit::Kind::reply_to_frame: in.on = RuleEvent::frame; break;
+            case io::Unit::Kind::frame: in.on = RuleEvent::send_frame; break;
+            default: return std::nullopt;
+        }
+        const auto* r = match(in);
+        if (r == nullptr) {
+            return std::nullopt;
+        }
+        using Action = io::Intervention::Action;
+        switch (r->action) {
+            case RuleAction::ignore: return io::Intervention{.action = Action::drop};
+            case RuleAction::nak: return io::Intervention{.action = Action::nak};
+            case RuleAction::delay:
+                return io::Intervention{.action = Action::delay, .delay = r->delay};
+            case RuleAction::disconnect: return io::Intervention{.action = Action::disconnect};
+            case RuleAction::corrupt: return io::Intervention{.action = Action::corrupt};
+            case RuleAction::oversize:
+                return io::Intervention{.action = Action::oversize, .size = r->size};
+            case RuleAction::abort: return io::Intervention{.action = Action::abort};
+            default: return std::nullopt;
+        }
+    }
+
+    asio::awaitable<void> later(milliseconds d, std::function<void()> process, Engine engine,
+                                Alive alive) {
+        co_await sleep_for(d);
+        if (!alive.expired() && current(engine)) {
+            process();
+        }
+    }
+
+    asio::awaitable<std::expected<void, std::string>> send_records(LinkRunner* to,
+                                                                   std::vector<std::string> records,
+                                                                   Alive alive) {
+        auto r = co_await to->send(records);
+        if (!alive.expired() && r) {
+            activity(false);
+            journal("out", to->status().role, records);
+        }
+        co_return r;
+    }
+
+    asio::awaitable<void> reply(LinkRunner& to, Rule rule, Engine engine, Alive alive) {
+        co_await sleep_for(rule.delay);
+        if (alive.expired() || !current(engine)) {
+            co_return;
+        }
+        const auto r = co_await send_records(&to, std::move(rule.records), alive);
+        if (!alive.expired() && !r) {
+            problem(std::format("scenario, {}: reply not delivered: {}", rule.id, r.error()));
+        }
+    }
+
+    asio::awaitable<void> start_scenario(Engine engine, Alive alive) {
+        const auto& start = *engine->scenario().start;
+        co_await sleep_for(start.after);
+        auto* to = alive.expired() ? nullptr : link(start.link.empty() ? "orders" : start.link);
+        while (!alive.expired() && current(engine) && !to->connected()) {
+            co_await sleep_for(milliseconds{20});
+        }
+        if (alive.expired() || !current(engine)) {
+            co_return;
+        }
+        const auto r = start.orders ? co_await send_new_orders()
+                                    : co_await send_records(to, start.records, alive);
+        if (alive.expired() || !current(engine)) {
+            co_return;
+        }
+        engine->start_result(r.has_value(), r ? "message delivered" : r.error());
+        rules_changed();
+    }
+
     asio::steady_timer wake_;
     SessionStatus status_{};
     std::deque<json> log_{};
+    Engine engine_{};
+    bool active_{false};
+    std::string last_report_{};
+    std::shared_ptr<const bool> alive_{std::make_shared<const bool>(true)};
 };
 
 // --- LIS simulator -----------------------------------------------------------------
@@ -610,15 +862,19 @@ public:
 
     // Sends a message on the orders link; item states change on delivery only.
     asio::awaitable<void> deliver(Outgoing out, std::string what) {
+        (void)co_await delivered(std::move(out), std::move(what));
+    }
+
+    asio::awaitable<std::expected<void, std::string>> delivered(Outgoing out, std::string what) {
         auto* l = link("orders");
         if (l == nullptr) {
-            co_return;
+            co_return std::unexpected("no link");
         }
         log(std::format("sending {}", what), out.records);
         const auto r = co_await l->send(out.records);
         if (!r) {
             problem(std::format("{} not delivered: {}", what, r.error()));
-            co_return;
+            co_return r;
         }
         activity(false);
         journal("out", l->status().role, out.records);
@@ -626,9 +882,18 @@ public:
             book_.delivered(out);
             changed();
         }
+        co_return r;
     }
 
 protected:
+    asio::awaitable<std::expected<void, std::string>> send_new_orders() override {
+        auto out = book_.orders({});
+        if (!out) {
+            co_return std::unexpected("nothing new to send");
+        }
+        co_return co_await delivered(std::move(*out), "orders");
+    }
+
     asio::awaitable<void> work() override {
         log(std::format("LIS simulator started ({} specimens in the order book)",
                         book_.specimens().size()));
@@ -648,6 +913,10 @@ private:
                         t.complete ? "" : " (INCOMPLETE: " + t.reason + ")"),
             printable_records(t));
         journal("in", from.status().role, record_texts(t), t.complete);
+        react(from, t, [this, t] { process(t); });
+    }
+
+    void process(const io::Transfer& t) {
         auto m = parse(t);
         if (!m) {
             problem(m.error());
@@ -682,8 +951,10 @@ public:
             activity(true);
             log(std::format("received {} records", t.records.size()), printable_records(t));
             journal("in", l.status().role, record_texts(t), t.complete);
-            inbox_.push_back(t);
-            wake();
+            react(l, t, [this, t] {
+                inbox_.push_back(t);
+                wake();
+            });
         });
         l.on_warning([this](const std::string& w) { log("link: " + w); });
         l.on_note([this](const std::string& w) { log(w); });
@@ -1296,6 +1567,34 @@ std::expected<void, std::string> Manager::reset(std::string_view name, ResetOpti
     }
     publish(name, "reset", json{{"reset_epoch", j.epoch}});
     return {};
+}
+
+std::expected<void, std::string> Manager::activate(std::string_view name, RuleScenario scenario) {
+    const auto it = instances_.find(name);
+    if (it == instances_.end()) {
+        return std::unexpected(std::format("start session {} first", name));
+    }
+    if (it->second->config().type == SessionType::gateway) {
+        return std::unexpected("a gateway passes messages on, it has no scenarios");
+    }
+    return it->second->activate(std::move(scenario));
+}
+
+std::expected<void, std::string> Manager::deactivate(std::string_view name) {
+    const auto it = instances_.find(name);
+    if (it == instances_.end()) {
+        return std::unexpected(std::format("session {} is not running", name));
+    }
+    it->second->deactivate();
+    return {};
+}
+
+std::expected<json, std::string> Manager::scenario_report(std::string_view name) const {
+    const auto it = instances_.find(name);
+    if (it == instances_.end()) {
+        return std::unexpected(std::format("session {} is not running", name));
+    }
+    return it->second->scenario_report();
 }
 
 void Manager::journal(std::string_view session, std::string_view dir, std::string_view link,

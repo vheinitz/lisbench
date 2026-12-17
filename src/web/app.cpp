@@ -647,6 +647,60 @@ struct App::State {
             return json_response(
                 json{{"ok", true}, {"reset_epoch", manager().reset_epoch(name)}}.dump());
         });
+        // Rule-based scenarios. The session is reset first, so that a test
+        // starts from a known state; "reset": false keeps its state.
+        post("/api/session/scenario", [this](const json& b) {
+            const auto name = text(b, "name");
+            const auto dir = options.data_dir / "scenarios";
+            std::string yaml;
+            if (b.contains("file")) {
+                const auto file = text(b, "file");
+                if (!valid_file_name(file, {".yaml", ".json"})) {
+                    return error(400, "'file' is the name of a .yaml or .json file in scenarios/");
+                }
+                std::ifstream in(dir / file);
+                if (!in) {
+                    return error(400, std::format("no scenario file {}", file));
+                }
+                yaml.assign(std::istreambuf_iterator<char>{in}, {});
+            } else if (b.contains("scenario")) {
+                yaml = b["scenario"].is_string() ? b["scenario"].get<std::string>()
+                                                 : b["scenario"].dump();
+            } else {
+                return error(400, "give 'file' or 'scenario'");
+            }
+            auto s = session::parse_rule_scenario(yaml, dir);
+            if (!s) {
+                return error(400, s.error());
+            }
+            if (!manager().running(name)) {
+                return error(400, std::format("start session {} first", name));
+            }
+            if (field<bool>(b, "reset", true)) {
+                if (auto r = manager().reset(
+                        name, {.drop_connections = field<bool>(b, "drop_connections", false)});
+                    !r) {
+                    return error(400, r.error());
+                }
+            }
+            if (auto r = manager().activate(name, std::move(*s)); !r) {
+                return error(400, r.error());
+            }
+            return json_response(manager().scenario_report(name)->dump());
+        });
+        post("/api/session/scenario/stop", [this](const json& b) {
+            const auto name = text(b, "name");
+            if (auto r = manager().deactivate(name); !r) {
+                return error(400, r.error());
+            }
+            return json_response(manager().scenario_report(name)->dump());
+        });
+        get_async("/api/session/scenario", [this](const Request& r) {
+            const auto name = query(r, "name");
+            return long_poll(
+                deadline(r), [this, name] { return manager().scenario_report(name); },
+                [](const json& j) { return j.value("done", false); });
+        });
         get_async("/api/session/messages", [this](const Request& r) {
             const auto name = query(r, "name");
             session::MessageFilter f{.dir = query(r, "dir"), .link = query(r, "link")};
