@@ -1,0 +1,10 @@
+# Active: a correct message of 2 MB (comment records), and before it one frame
+# that is longer than LIS01-A2 allows.
+lisbench: rules/1
+name: message too large
+start:
+  after: 1s
+  records: ["H|\\^&", "P|1", "O|1|S-1||^^^GLU|R", "L|1|N"]
+  size: 2000000
+rules:
+  - {id: long frame, on: send_frame, frame: 1, nth: 1, do: oversize, size: 5000}

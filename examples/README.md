@@ -24,6 +24,18 @@ Fault injection from the command line: `--fault ack:2:nak` (answer the
 second frame with NAK), `--fault frame:every3:corrupt`, `--fault eot:all:drop`,
 `--fault ack:1:delay:20000`.
 
+## Rule-based scenarios
+
+`scenarios/*.yaml` make a running session (`lisbench serve`) misbehave in
+one particular way while a test runs (docs/spec/features.md, 9.12). With the
+files in `scenarios/` of the data directory and a session `lis` running:
+
+```console
+curl -H "Authorization: Bearer $TOKEN" -d '{"name": "lis", "file": "busy.yaml"}' localhost:8770/api/session/scenario
+# ... the test drives the program under test ...
+curl -H "Authorization: Bearer $TOKEN" "localhost:8770/api/session/scenario?name=lis&wait=30"
+```
+
 ## Monitor
 
 The instrument connects to the monitor on port 15001, the monitor connects

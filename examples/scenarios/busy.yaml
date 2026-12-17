@@ -1,0 +1,6 @@
+# The LIS refuses the first request (NAK: busy). LIS01-A2: the sender waits 10 s.
+lisbench: rules/1
+name: busy
+rules:
+  - {id: busy, on: enq, nth: 1, do: nak}
+  - {id: results, on: message, times: {min: 1}}

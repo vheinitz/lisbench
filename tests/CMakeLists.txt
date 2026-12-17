@@ -25,6 +25,7 @@ add_executable(lisbench_tests
   test_fetch.cpp
   test_webapp.cpp
   test_session.cpp
+  test_rules.cpp
 )
 target_link_libraries(lisbench_tests PRIVATE lisbench::core lisbench::sim lisbench::monitor lisbench::mapper lisbench::conform lisbench::web lisbench::webapp lisbench::session lisbench_warnings nlohmann_json::nlohmann_json Catch2::Catch2WithMain)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -32,7 +33,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 target_compile_definitions(lisbench_tests PRIVATE LISBENCH_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/corpus"
                                                   LISBENCH_DEVICES_DIR="${PROJECT_SOURCE_DIR}/docs/devices"
-                                                  LISBENCH_WEB_DIR="${PROJECT_SOURCE_DIR}/web")
+                                                  LISBENCH_WEB_DIR="${PROJECT_SOURCE_DIR}/web"
+                                                  LISBENCH_EXAMPLES_DIR="${PROJECT_SOURCE_DIR}/examples")
 
 include(${catch2_SOURCE_DIR}/extras/Catch.cmake)
 # PRE_TEST: a cross build cannot run the test binary while it is being built.

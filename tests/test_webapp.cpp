@@ -319,6 +319,16 @@ device: {{mode: host-query, specimens: [S-1], interval: 100ms, query_timeout: 5s
     const std::string auth = std::format("Authorization: Bearer {}\r\n", token);
     const json start_analyzer = {{"name", "analyzer"}};
     const json reset_lis = {{"name", "lis"}};
+    fs::create_directories(dir / "scenarios");
+    std::ofstream(dir / "scenarios" / "busy.yaml")
+        << "lisbench: rules/1\nname: busy\nrules: [{id: b, on: enq, nth: 1, do: nak}]\n";
+    const json use_file = {{"name", "lis"}, {"file", "busy.yaml"}, {"reset", false}};
+    const json rules = {{"lisbench", "rules/1"},
+                        {"name", "nothing"},
+                        {"rules", json::array({{{"on", "message"}, {"times", 0}}})}};
+    const json use_inline = {{"name", "lis"}, {"scenario", rules}, {"reset", false}};
+    const json bad_rules = {{"name", "lis"}, {"scenario", "lisbench: rules/1\nname: x\n"}};
+    const json bad_file = {{"name", "lis"}, {"file", "../sessions/lis.yaml"}};
     std::map<std::string, Reply> r;
     std::chrono::steady_clock::duration empty_poll{};
     asio::co_spawn(
@@ -342,6 +352,18 @@ device: {{mode: host-query, specimens: [S-1], interval: 100ms, query_timeout: 5s
                 port, "GET", std::format("/api/session/messages?name=lis&since={}&wait=1", last),
                 nullptr, auth);
             empty_poll = std::chrono::steady_clock::now() - t0;
+            // A rule-based scenario from a file and from the request.
+            r["scenario"] = co_await http(port, "POST", "/api/session/scenario", use_file, auth);
+            r["scenario waits"] =
+                co_await http(port, "GET", "/api/session/scenario?name=lis&wait=1", nullptr, auth);
+            r["scenario inline"] =
+                co_await http(port, "POST", "/api/session/scenario", use_inline, auth);
+            r["scenario bad"] =
+                co_await http(port, "POST", "/api/session/scenario", bad_rules, auth);
+            r["scenario bad file"] =
+                co_await http(port, "POST", "/api/session/scenario", bad_file, auth);
+            r["scenario stop"] =
+                co_await http(port, "POST", "/api/session/scenario/stop", reset_lis, auth);
             r["reset"] = co_await http(port, "POST", "/api/session/reset", reset_lis, auth);
             r["after reset"] =
                 co_await http(port, "GET", "/api/session/orders?name=lis", nullptr, auth);
@@ -397,6 +419,17 @@ device: {{mode: host-query, specimens: [S-1], interval: 100ms, query_timeout: 5s
     CHECK(glu);
     CHECK(r["nothing new"].body["messages"].empty());
     CHECK(empty_poll >= 900ms);
+
+    INFO(r["scenario"].body.dump(1));
+    REQUIRE(r["scenario"].status == 200);
+    CHECK(r["scenario"].body["scenario"] == "busy");
+    CHECK(r["scenario"].body["active"] == true);
+    CHECK(r["scenario waits"].body["done"] == false);
+    CHECK(r["scenario inline"].body["scenario"] == "nothing");
+    CHECK(r["scenario inline"].body["ok"] == true);
+    CHECK(r["scenario bad"].status == 400);
+    CHECK(r["scenario bad file"].status == 400);
+    CHECK(r["scenario stop"].body["active"] == false);
 
     // Reset: back to the file's specimens, journal and counters empty.
     CHECK(r["reset"].body["reset_epoch"] == 1);

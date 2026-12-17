@@ -21,6 +21,7 @@
 #include "lisbench/session/catalog.hpp"
 #include "lisbench/session/config.hpp"
 #include "lisbench/session/order_book.hpp"
+#include "lisbench/session/rules.hpp"
 
 namespace lisbench::session {
 
@@ -54,7 +55,8 @@ struct SessionStatus {
 
 // Events: kind "status" (SessionStatus), "log" ({t, text, lines}), "book"
 // (the LIS order book), "specimens" (the instrument's recent specimens),
-// "message" (a journal entry, see Manager::messages), "reset" ({reset_epoch}).
+// "message" (a journal entry, see Manager::messages), "reset" ({reset_epoch}),
+// "scenario" (Manager::scenario_report without its events).
 using EventSink = std::function<void(std::string_view session, std::string_view kind,
                                      const nlohmann::json& data)>;
 
@@ -118,6 +120,14 @@ public:
     // an instrument's specimen list from the start, gateway counters zero.
     std::expected<void, std::string> reset(std::string_view name, ResetOptions options = {});
     [[nodiscard]] std::uint64_t reset_epoch(std::string_view name) const;
+
+    // Rule-based scenarios (rules.hpp) of a running LIS or instrument session:
+    // one at a time; activating replaces the one before, reset() ends it.
+    std::expected<void, std::string> activate(std::string_view name, RuleScenario scenario);
+    std::expected<void, std::string> deactivate(std::string_view name);
+    // RuleEngine::report() with "active", after the end the last one.
+    [[nodiscard]] std::expected<nlohmann::json, std::string> scenario_report(
+        std::string_view name) const;
 
     // The message journal: every message received or sent, in order, with a
     // sequence number that only grows (also across resets):

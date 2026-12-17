@@ -47,7 +47,28 @@ struct Transfer {
     std::string reason{};
 };
 
+// One unit the link is about to send (LIS01-A2 only), for a handler that
+// changes the behaviour while the session runs. Faults act before it.
+struct Unit {
+    enum class Kind : std::uint8_t { reply_to_enq, reply_to_frame, enq, frame, eot };
+    Kind kind{};
+    // reply_to_frame, frame: which frame of the message, 1-based; a repeated
+    // frame keeps its number. A reply is always the ACK, not the link's own NAK.
+    std::size_t frame{0};
+};
+
+struct Intervention {
+    enum class Action : std::uint8_t { drop, nak, corrupt, delay, oversize, abort, disconnect };
+    Action action{};
+    milliseconds delay{0};
+    std::size_t size{0};  // oversize: characters of text in the frame
+};
+
+// The frame with its text filled up to that many characters, checksum correct.
+[[nodiscard]] bytes oversized(bytes_view frame, std::size_t text_size);
+
 struct SessionHandlers {
+    std::function<std::optional<Intervention>(const Unit&)> on_unit;
     std::function<void(const WireEvent&)> on_wire;
     std::function<void(const Transfer&)> on_transfer;
     std::function<void(const std::string&)> on_warning;
@@ -95,6 +116,8 @@ private:
     asio::awaitable<void> write_loop();
     asio::awaitable<void> timer_loop();
     void dispatch(const lis01::Events& events);
+    // false: nothing goes out (dropped, aborted or disconnected).
+    bool intervene(Outgoing& out);
     void notify();
     void close_stream();
 
@@ -115,6 +138,16 @@ private:
 
     std::deque<Outgoing> write_queue_{};
     std::map<lis01::MessageId, lis01::Outcome> results_{};
+    // For on_unit: what came in since the last reply, the frame it was about,
+    // and the frame sent last.
+    bytes since_reply_{};
+    bytes last_in_{};
+    bytes last_out_{};
+    std::size_t frame_in_{0};
+    std::size_t frame_out_{0};
+    bool abort_{false};
+    std::deque<lis01::MessageId> unfinished_{};
+
     std::vector<bytes> records_{};
     std::deque<Transfer> transfers_{};
     bool closing_{false};

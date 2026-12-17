@@ -44,6 +44,10 @@ struct Fault {
 // "ack:all:delay:20000".
 [[nodiscard]] std::expected<Fault, std::string> parse_fault(std::string_view spec);
 
+// Wrong checksum for a frame (the last digit, so that only the checksum check
+// can catch it), '?' for anything else.
+void corrupt(bytes& unit);
+
 struct Outgoing {
     bytes data{};
     milliseconds delay{0};

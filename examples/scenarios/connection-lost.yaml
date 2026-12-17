@@ -1,0 +1,7 @@
+# The connection breaks in the middle of the partner's message: frame 3 is not
+# acknowledged. Expected: the partner connects again and sends all of it again.
+lisbench: rules/1
+name: connection lost during a message
+rules:
+  - {id: cut, on: frame, frame: 3, nth: 1, do: disconnect}
+  - {id: again, on: message, times: 1}

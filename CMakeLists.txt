@@ -97,6 +97,7 @@ add_library(lisbench_session
   src/session/config.cpp
   src/session/order_book.cpp
   src/session/device_model.cpp
+  src/session/rules.cpp
   src/session/manager.cpp
 )
 add_library(lisbench::session ALIAS lisbench_session)

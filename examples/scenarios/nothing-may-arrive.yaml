@@ -1,0 +1,5 @@
+# Counts what must not happen, e.g. results sent before they are confirmed.
+lisbench: rules/1
+name: no results yet
+rules:
+  - {id: no results, on: message, where: "R.value != ''", times: 0}
